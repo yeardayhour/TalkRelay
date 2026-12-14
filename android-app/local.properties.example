@@ -1,0 +1,8 @@
+# Android Studio가 sdk.dir을 자동으로 채워줍니다.
+# 아래에 본인의 Gemini API 키를 넣으세요. (한도가 부족할 경우 다른 프로젝트의 보조 키를 추가할 수 있습니다.)
+GEMINI_API_KEY=여기에_GEMINI_API_KEY_입력
+GEMINI_API_KEY_BACKUP=
+
+# (선택 사항) TalkRelay 웹 서버 브릿지 연동용
+TALKRELAY_SERVER_URL=
+TALKRELAY_BRIDGE_TOKEN=

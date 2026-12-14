@@ -1,0 +1,561 @@
+import React, { useState } from 'react';
+import { BellRing, Edit3, Plus, RotateCcw, Shield, Trash2, UserPlus } from 'lucide-react';
+import type {
+  BridgeSettings,
+  ReplyMode,
+  Room,
+  ToneProfile,
+  UncollectedDetection,
+} from '../types.ts';
+
+interface RoomsPersonaViewProps {
+  rooms: Room[];
+  tones: ToneProfile[];
+  bridge: BridgeSettings;
+  uncollected: UncollectedDetection[];
+  onNewRoom: () => void;
+  onEditRoom: (room: Room) => void;
+  onChangeMode: (roomId: string, mode: ReplyMode) => Promise<void>;
+  onClearMemory: (roomId: string) => Promise<void>;
+  onDeleteRoom: (roomId: string) => Promise<void>;
+  onTestInSimulator: (roomId: string) => void;
+  onGoToTones: () => void;
+  onSaveBridgeSettings: (patch: {
+    globalGuardrails?: string;
+    defaultUnknownRoomMode?: 'approval' | 'off';
+    defaultToneProfileId?: string | null;
+    collectUnknownRooms?: boolean;
+    quietHoursEnabled?: boolean;
+    quietHoursStart?: string;
+    quietHoursEnd?: string;
+    myStatusNote?: string;
+    sensitiveKeywords?: string;
+    ignoreMediaOnlyNotifications?: boolean;
+  }) => Promise<void>;
+  onCollectUncollected: (id: string) => Promise<void>;
+  onClearUncollected: () => Promise<void>;
+}
+
+const STATUS_PRESETS = [
+  { label: '초기화', value: '' },
+  { label: '운전 중', value: '지금 운전 중이라 길게 보기 어려워요. 도착 후 확인 예정.' },
+  { label: '회의 중', value: '지금 회의 중이라 급한 용건만 짧게 답장 가능해요.' },
+  { label: '집중 작업', value: '작업 집중 중이라 2시간 뒤쯤 여유롭게 답장 가능해요.' },
+];
+
+export const RoomsPersonaView: React.FC<RoomsPersonaViewProps> = ({
+  rooms,
+  tones,
+  bridge,
+  uncollected,
+  onNewRoom,
+  onEditRoom,
+  onChangeMode,
+  onClearMemory,
+  onDeleteRoom,
+  onTestInSimulator,
+  onGoToTones,
+  onSaveBridgeSettings,
+  onCollectUncollected,
+  onClearUncollected,
+}) => {
+  const [guardrails, setGuardrails] = useState(bridge.globalGuardrails);
+  const [unknownMode, setUnknownMode] = useState<'approval' | 'off'>(
+    bridge.defaultUnknownRoomMode
+  );
+  const [defaultToneId, setDefaultToneId] = useState<string>(
+    bridge.defaultToneProfileId ?? ''
+  );
+  const [collectMode, setCollectMode] = useState<boolean>(bridge.collectUnknownRooms);
+  const [quietEnabled, setQuietEnabled] = useState<boolean>(bridge.quietHoursEnabled);
+  const [quietStart, setQuietStart] = useState<string>(bridge.quietHoursStart);
+  const [quietEnd, setQuietEnd] = useState<string>(bridge.quietHoursEnd);
+  const [myStatusNote, setMyStatusNote] = useState<string>(bridge.myStatusNote);
+  const [sensitiveKeywords, setSensitiveKeywords] = useState<string>(bridge.sensitiveKeywords);
+  const [ignoreMediaOnly, setIgnoreMediaOnly] = useState<boolean>(
+    bridge.ignoreMediaOnlyNotifications
+  );
+
+  const [togglingCollect, setTogglingCollect] = useState(false);
+  const [savingGlobal, setSavingGlobal] = useState(false);
+  const [savedNotice, setSavedNotice] = useState(false);
+
+  const handleToggleCollectImmediate = async (nextValue: boolean) => {
+    setCollectMode(nextValue);
+    setTogglingCollect(true);
+    try {
+      await onSaveBridgeSettings({ collectUnknownRooms: nextValue });
+    } finally {
+      setTogglingCollect(false);
+    }
+  };
+
+  const handleGlobalSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingGlobal(true);
+    setSavedNotice(false);
+    try {
+      await onSaveBridgeSettings({
+        globalGuardrails: guardrails,
+        defaultUnknownRoomMode: unknownMode,
+        defaultToneProfileId: defaultToneId || null,
+        collectUnknownRooms: collectMode,
+        quietHoursEnabled: quietEnabled,
+        quietHoursStart: quietStart,
+        quietHoursEnd: quietEnd,
+        myStatusNote,
+        sensitiveKeywords,
+        ignoreMediaOnlyNotifications: ignoreMediaOnly,
+      });
+      setSavedNotice(true);
+      setTimeout(() => setSavedNotice(false), 2500);
+    } finally {
+      setSavingGlobal(false);
+    }
+  };
+
+  return (
+    <div className="space-y-8">
+      <div className="flex flex-col gap-4 border-b border-slate-200 pb-5 sm:flex-row sm:items-end sm:justify-between">
+        <div>
+          <h1 className="text-xl font-bold tracking-tight text-slate-900">
+            대화방별 페르소나 및 규칙
+          </h1>
+          <p className="mt-1 text-sm text-slate-600">
+            대화방마다 기억 수(최대 200건), 대답 텀, 한 줄씩 나눠 보내기, 알림창 기록 유지 여부를 개별 제어합니다.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={onNewRoom}
+          className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-slate-800 whitespace-nowrap shrink-0"
+        >
+          <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>새 대화방 추가</span>
+        </button>
+      </div>
+
+      {/* Collect Mode Control Bar */}
+      <section className="flex flex-col gap-4 rounded-xl border border-slate-200 bg-white p-5 sm:flex-row sm:items-center sm:justify-between">
+        <div className="space-y-1">
+          <div className="flex items-center gap-2">
+            <BellRing className="h-4 w-4 text-slate-700" aria-hidden="true" />
+            <h2 className="text-sm font-bold text-slate-900">
+              새 대화방 자동 수집 모드
+            </h2>
+            <span className="text-xs font-semibold text-slate-500">
+              · {collectMode ? '수집 켜짐 (자동 등록)' : '수집 꺼짐 (등록된 방만 처리)'}
+            </span>
+          </div>
+          <p className="text-xs text-slate-600">
+            {collectMode
+              ? '모르는 상대나 새 단톡방 알림이 오면 자동으로 감지해 이 목록에 새 페르소나 방으로 수집합니다.'
+              : '수집 모드가 꺼져 있어 미등록 대화방 알림이 와도 페르소나 목록에 자동으로 추가되지 않습니다.'}
+          </p>
+        </div>
+
+        <div className="inline-grid grid-cols-2 gap-1 rounded-lg bg-slate-100 p-1 shrink-0">
+          <button
+            type="button"
+            disabled={togglingCollect}
+            onClick={() => handleToggleCollectImmediate(true)}
+            className={`rounded-md px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+              collectMode
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            수집 켜기 (ON)
+          </button>
+          <button
+            type="button"
+            disabled={togglingCollect}
+            onClick={() => handleToggleCollectImmediate(false)}
+            className={`rounded-md px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+              !collectMode
+                ? 'bg-slate-900 text-white shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            수집 끄기 (OFF)
+          </button>
+        </div>
+      </section>
+
+      {/* Uncollected Room Detections (only shown if any exist) */}
+      {uncollected.length > 0 && (
+        <section className="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
+          <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
+            <div>
+              <h2 className="text-sm font-bold text-slate-900">
+                수집 제외된 최근 알림 ({uncollected.length})
+              </h2>
+              <p className="text-xs text-slate-500">
+                수집 모드 OFF 상태에서 감지되어 페르소나 목록에 추가되지 않은 방입니다. 필요한 방만 골라 추가할 수 있습니다.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={onClearUncollected}
+              className="text-xs font-semibold text-slate-500 hover:text-slate-900 whitespace-nowrap"
+            >
+              목록 비우기
+            </button>
+          </div>
+          <ul className="divide-y divide-slate-100">
+            {uncollected.map((item) => (
+              <li
+                key={item.id}
+                className="flex flex-wrap items-center justify-between gap-3 py-2.5 text-xs"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
+                    <span className="font-semibold text-slate-900">{item.roomKey}</span>
+                    <span className="text-slate-400">·</span>
+                    <span className="text-slate-600">
+                      {item.isGroupChat ? '단톡방' : '1:1'} · 보낸이 {item.senderName}
+                    </span>
+                    <span className="text-slate-400">·</span>
+                    <span className="font-mono tabular-nums text-slate-500">
+                      {item.hitCount}회 감지
+                    </span>
+                  </div>
+                  <p className="mt-0.5 truncate text-slate-500">
+                    최근 메시지: {item.lastMessage}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onCollectUncollected(item.id)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 whitespace-nowrap"
+                >
+                  <UserPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>페르소나에 추가</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {rooms.length === 0 ? (
+        <div className="rounded-xl border border-slate-200 bg-white px-6 py-14 text-center">
+          <p className="text-sm font-semibold text-slate-900">등록된 대화방 규칙이 없습니다.</p>
+          <p className="mt-1 text-xs text-slate-500">
+            새 대화방을 추가하면 상대방에 맞는 말투와 자동/승인 규칙을 지정할 수 있습니다.
+          </p>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
+          {rooms.map((room) => {
+            const linkedTone = room.toneProfileId
+              ? tones.find((t) => t.id === room.toneProfileId)
+              : null;
+            return (
+              <article
+                key={room.id}
+                className="flex flex-col justify-between rounded-xl border border-slate-200 bg-white p-5"
+              >
+                <div className="space-y-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <h2 className="text-base font-bold text-slate-900 truncate">
+                        {room.displayName}
+                      </h2>
+                      <p className="mt-0.5 text-xs text-slate-500 leading-relaxed">
+                        키 <span className="font-mono">{room.roomKey}</span> ·{' '}
+                        {room.roomType === 'group' ? '단톡방' : '1:1'} · 기억{' '}
+                        <span className="tabular-nums">{room.contextWindow}</span>건 · 텀{' '}
+                        <span className="tabular-nums">
+                          {room.replyDelayMinSeconds}~{room.replyDelayMaxSeconds}초
+                        </span>
+                        {room.splitReplyEnabled ? ' · 분할 전송' : ' · 한 번에 전송'}
+                        {room.keepNotifRecord ? ' · 알림유지' : ''}
+                        {linkedTone ? ` · 말투 ${linkedTone.name}` : ''}
+                      </p>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => onEditRoom(room)}
+                      aria-label={`${room.displayName} 편집`}
+                      className="rounded-lg p-1.5 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700"
+                    >
+                      <Edit3 className="h-4 w-4" />
+                    </button>
+                  </div>
+
+                  {/* Mode Segmented Toggle */}
+                  <div className="grid grid-cols-3 gap-1 rounded-lg bg-slate-100 p-1">
+                    {(
+                      [
+                        { id: 'auto', label: '자동 답장' },
+                        { id: 'approval', label: '승인 모드' },
+                        { id: 'off', label: '끄기' },
+                      ] as const
+                    ).map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => onChangeMode(room.id, m.id)}
+                        className={`rounded-md py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                          room.replyMode === m.id
+                            ? 'bg-white text-slate-900 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <p className="line-clamp-3 text-xs leading-relaxed text-slate-600">
+                    {room.personaPrompt}
+                  </p>
+                  {room.triggerKeywords.length > 0 && (
+                    <p className="text-[11px] text-slate-500">
+                      호출 키워드: {room.triggerKeywords.join(', ')}
+                    </p>
+                  )}
+                </div>
+
+                <div className="mt-5 flex items-center justify-between border-t border-slate-100 pt-3.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => onTestInSimulator(room.id)}
+                    className="font-semibold text-slate-900 hover:underline underline-offset-2"
+                  >
+                    시뮬레이터에서 테스트 →
+                  </button>
+
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => onClearMemory(room.id)}
+                      title="최근 대화 기억 초기화"
+                      className="rounded-md p-1.5 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-700"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onDeleteRoom(room.id)}
+                      title="대화방 삭제"
+                      className="rounded-md p-1.5 text-slate-400 transition-colors hover:bg-red-50 hover:text-red-600"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Global Guardrails, Status Note, Quiet Hours & Safety Policies */}
+      <section className="rounded-xl border border-slate-200 bg-white p-6">
+        <div className="flex items-start gap-3 border-b border-slate-200 pb-4">
+          <Shield className="mt-0.5 h-5 w-5 text-slate-700" aria-hidden="true" />
+          <div>
+            <h2 className="text-base font-bold text-slate-900">
+              실사용 안전 규칙 · 내 상태 메모 · 방해 금지 시간
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-600">
+              모든 대화방에 공통 적용되는 안전 규칙과, 내 현재 상황(운전/회의), 야간 방해 금지 시간대를 설정합니다.
+            </p>
+          </div>
+        </div>
+
+        <form onSubmit={handleGlobalSave} className="mt-5 space-y-5">
+          {/* Current Status Note */}
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label htmlFor="my-status-note" className="text-xs font-semibold text-slate-700">
+                현재 내 상태 메모 (전역 상황 컨텍스트)
+              </label>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {STATUS_PRESETS.map((p) => (
+                  <button
+                    key={p.label}
+                    type="button"
+                    onClick={() => setMyStatusNote(p.value)}
+                    className="rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100"
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <input
+              id="my-status-note"
+              type="text"
+              value={myStatusNote}
+              onChange={(e) => setMyStatusNote(e.target.value)}
+              placeholder="예: 오늘 오후 6시까지 회의 중 / 지금 운전 중이라 짧게만 확인 가능"
+              className="w-full rounded-lg border border-slate-200 px-3.5 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
+            {/* Quiet Hours */}
+            <div className="space-y-2.5 rounded-lg border border-slate-200 bg-slate-50/70 p-4">
+              <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-slate-800">
+                <input
+                  type="checkbox"
+                  checked={quietEnabled}
+                  onChange={(e) => setQuietEnabled(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-300 accent-slate-900"
+                />
+                <span>야간 방해 금지 시간 (자동 답장 대신 승인 대기로 전환)</span>
+              </label>
+              <div className="flex items-center gap-2 text-xs">
+                <input
+                  type="time"
+                  value={quietStart}
+                  onChange={(e) => setQuietStart(e.target.value)}
+                  disabled={!quietEnabled}
+                  className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 disabled:opacity-50"
+                />
+                <span className="text-slate-500">부터</span>
+                <input
+                  type="time"
+                  value={quietEnd}
+                  onChange={(e) => setQuietEnd(e.target.value)}
+                  disabled={!quietEnabled}
+                  className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 disabled:opacity-50"
+                />
+                <span className="text-slate-500">까지 (한국 시간)</span>
+              </div>
+            </div>
+
+            {/* Unknown Room Mode & Media Filter */}
+            <div className="space-y-3 rounded-lg border border-slate-200 bg-slate-50/70 p-4">
+              <div>
+                <span className="mb-1.5 block text-xs font-semibold text-slate-700">
+                  수집 모드 ON일 때 새 대화방 기본 처리
+                </span>
+                <div className="inline-grid grid-cols-2 gap-1 rounded-lg bg-slate-200/70 p-1">
+                  <button
+                    type="button"
+                    onClick={() => setUnknownMode('approval')}
+                    className={`rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                      unknownMode === 'approval'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    승인 대기함 (권장)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setUnknownMode('off')}
+                    className={`rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                      unknownMode === 'off'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    꺼짐(기록만)
+                  </button>
+                </div>
+              </div>
+
+              <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={ignoreMediaOnly}
+                  onChange={(e) => setIgnoreMediaOnly(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-300 accent-slate-900"
+                />
+                <span>&lsquo;사진을 보냈습니다&rsquo;, &lsquo;이모티콘&rsquo; 등 미디어 단독 알림 무시</span>
+              </label>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+            <div>
+              <div className="mb-1.5 flex items-center justify-between">
+                <label
+                  htmlFor="default-tone-select"
+                  className="text-xs font-semibold text-slate-700"
+                >
+                  새 대화방 자동 생성 시 기본 적용할 내 말투
+                </label>
+                <button
+                  type="button"
+                  onClick={onGoToTones}
+                  className="text-xs font-semibold text-slate-700 hover:underline underline-offset-2"
+                >
+                  내 말투 학습 →
+                </button>
+              </div>
+              <select
+                id="default-tone-select"
+                value={defaultToneId}
+                onChange={(e) => setDefaultToneId(e.target.value)}
+                className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
+              >
+                <option value="">기본 말투 없음 (페르소나 지침만 사용)</option>
+                {tones.map((tone) => (
+                  <option key={tone.id} value={tone.id}>
+                    {tone.name} (예시 {tone.sampleMessages.length}문장)
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label
+                htmlFor="sensitive-keywords"
+                className="mb-1.5 block text-xs font-semibold text-slate-700"
+              >
+                민감 키워드 (포함 시 자동답장 대신 승인 대기 전환)
+              </label>
+              <input
+                id="sensitive-keywords"
+                type="text"
+                value={sensitiveKeywords}
+                onChange={(e) => setSensitiveKeywords(e.target.value)}
+                placeholder="예: 계좌,송금,이체,비밀번호,인증번호,신분증,급해"
+                className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label
+              htmlFor="global-guardrails"
+              className="mb-1.5 block text-xs font-semibold text-slate-700"
+            >
+              전역 안전 프롬프트
+            </label>
+            <textarea
+              id="global-guardrails"
+              rows={3}
+              value={guardrails}
+              onChange={(e) => setGuardrails(e.target.value)}
+              className="w-full rounded-lg border border-slate-200 px-3.5 py-2.5 text-sm leading-relaxed text-slate-900 focus:border-slate-900 focus:outline-none"
+            />
+          </div>
+
+          <div className="flex items-center justify-end gap-3">
+            {savedNotice && (
+              <span className="text-xs font-semibold text-emerald-700">
+                전역 정책이 저장되었습니다.
+              </span>
+            )}
+            <button
+              type="submit"
+              disabled={savingGlobal}
+              className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-slate-800 disabled:opacity-50"
+            >
+              {savingGlobal ? '저장 중...' : '전역 설정 저장'}
+            </button>
+          </div>
+        </form>
+      </section>
+    </div>
+  );
+};

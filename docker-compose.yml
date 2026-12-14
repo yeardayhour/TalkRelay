@@ -1,0 +1,19 @@
+services:
+  talkrelay:
+    build: .
+    container_name: talkrelay
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+    volumes:
+      - ./data:/app/data
+    networks:
+      - portal_net
+
+networks:
+  portal_net:
+    external: true
+    name: ${PORTAL_NETWORK:-portal_net}

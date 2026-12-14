@@ -1,0 +1,6 @@
+{
+  "name": "TalkRelay Studio",
+  "description": "카카오톡 AI 자동 답장 시뮬레이터, 대화방별 페르소나 관리 및 안드로이드 NotificationListenerService 연동 스튜디오",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
