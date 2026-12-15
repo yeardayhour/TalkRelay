@@ -157,6 +157,13 @@ db.exec(`
 
   CREATE INDEX IF NOT EXISTS idx_bridge_dispatches_status_avail
     ON bridge_dispatches(status, available_at);
+
+  CREATE TABLE IF NOT EXISTS embedding_cache (
+    text_hash TEXT PRIMARY KEY,
+    model TEXT NOT NULL,
+    vector_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
 `);
 
 function ensureColumn(tableName: string, columnName: string, definition: string): void {
@@ -511,6 +518,10 @@ function parseConversationPairs(raw: string | null | undefined): ToneConversatio
         id: typeof x.id === 'string' && x.id.trim() ? x.id : `pair_${idx}_${crypto.randomUUID().slice(0, 6)}`,
         incoming: x.incoming.trim(),
         reply: x.reply.trim(),
+        rejectedReply:
+          typeof x.rejectedReply === 'string' && x.rejectedReply.trim()
+            ? x.rejectedReply.trim()
+            : undefined,
         note: typeof x.note === 'string' ? x.note.trim() : undefined,
       }));
   } catch {
@@ -878,6 +889,37 @@ export function clearRoomMessages(roomId: string): number {
 export function deleteSingleMessage(roomId: string, messageId: string): boolean {
   const res = db.prepare('DELETE FROM messages WHERE id = ? AND room_id = ?').run(messageId, roomId);
   return res.changes > 0;
+}
+
+export function getRoomMessageById(roomId: string, messageId: string): ChatMessage | null {
+  const row = db
+    .prepare(
+      `SELECT m.*, r.display_name AS room_display_name, r.room_key AS room_key
+       FROM messages m JOIN rooms r ON r.id = m.room_id
+       WHERE m.id = ? AND m.room_id = ?`
+    )
+    .get(messageId, roomId) as unknown as MessageRow | undefined;
+  return row ? mapMessage(row) : null;
+}
+
+export function updateRoomMessageContent(
+  roomId: string,
+  messageId: string,
+  content: string
+): ChatMessage | null {
+  const clean = content.trim();
+  if (!clean) return null;
+  const res = db
+    .prepare('UPDATE messages SET content = ? WHERE id = ? AND room_id = ?')
+    .run(clean, messageId, roomId);
+  if (res.changes === 0) return null;
+  const row = db
+    .prepare(
+      `SELECT m.*, r.display_name AS room_display_name, r.room_key AS room_key
+       FROM messages m JOIN rooms r ON r.id = m.room_id WHERE m.id = ?`
+    )
+    .get(messageId) as unknown as MessageRow | undefined;
+  return row ? mapMessage(row) : null;
 }
 
 export function insertMessage(input: {
@@ -1573,6 +1615,84 @@ export function deleteToneProfile(id: string): boolean {
   db.prepare('UPDATE bridge_settings SET default_tone_profile_id = NULL WHERE default_tone_profile_id = ?').run(id);
   const res = db.prepare('DELETE FROM tone_profiles WHERE id = ?').run(id);
   return res.changes > 0;
+}
+
+export function prependToneConversationPair(
+  toneProfileId: string,
+  pair: { incoming: string; reply: string; rejectedReply?: string; note?: string }
+): ToneProfile | null {
+  const existing = getToneProfileById(toneProfileId);
+  if (!existing) return null;
+  const incoming = pair.incoming.trim();
+  const reply = pair.reply.trim();
+  const rejectedReply = pair.rejectedReply?.trim();
+  if (!incoming || !reply) return existing;
+
+  const deduped = existing.conversationPairs.filter(
+    (p) => !(p.incoming.trim() === incoming && p.reply.trim() === reply)
+  );
+  const nextPairs: ToneConversationPair[] = [
+    {
+      id: `pair_learn_${Date.now()}_${crypto.randomUUID().slice(0, 4)}`,
+      incoming,
+      reply,
+      ...(rejectedReply && rejectedReply !== reply ? { rejectedReply } : {}),
+      note: pair.note || '교정 학습',
+    },
+    ...deduped,
+  ].slice(0, 1000);
+
+  return updateToneProfile(toneProfileId, { conversationPairs: nextPairs });
+}
+
+export function getCachedEmbeddings(
+  hashes: string[],
+  model: string
+): Map<string, number[]> {
+  const result = new Map<string, number[]>();
+  if (hashes.length === 0) return result;
+  const unique = Array.from(new Set(hashes));
+  const chunkSize = 200;
+  for (let i = 0; i < unique.length; i += chunkSize) {
+    const chunk = unique.slice(i, i + chunkSize);
+    const placeholders = chunk.map(() => '?').join(',');
+    const rows = db
+      .prepare(
+        `SELECT text_hash, vector_json FROM embedding_cache
+         WHERE model = ? AND text_hash IN (${placeholders})`
+      )
+      .all(model, ...chunk) as Array<{ text_hash: string; vector_json: string }>;
+    for (const row of rows) {
+      try {
+        const vec = JSON.parse(row.vector_json);
+        if (Array.isArray(vec) && vec.length > 0) {
+          result.set(row.text_hash, vec);
+        }
+      } catch {
+        // ignore corrupt entry
+      }
+    }
+  }
+  return result;
+}
+
+export function saveCachedEmbeddings(
+  entries: Array<{ hash: string; model: string; vector: number[] }>
+): void {
+  if (entries.length === 0) return;
+  const now = nowIso();
+  const stmt = db.prepare(
+    `INSERT INTO embedding_cache (text_hash, model, vector_json, updated_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(text_hash) DO UPDATE SET
+       model = excluded.model,
+       vector_json = excluded.vector_json,
+       updated_at = excluded.updated_at`
+  );
+  for (const entry of entries) {
+    if (!entry.hash || !Array.isArray(entry.vector) || entry.vector.length === 0) continue;
+    stmt.run(entry.hash, entry.model, JSON.stringify(entry.vector), now);
+  }
 }
 
 export function rotateBridgeToken(): {

@@ -36,6 +36,12 @@ interface SimulatorViewProps {
   onClearMemory: (roomId: string) => Promise<void>;
   onLearnRoomMemory: (roomId: string) => Promise<{ inserted: number; updated: number }>;
   onDeleteMessage: (roomId: string, messageId: string) => Promise<void>;
+  onCorrectMessage: (
+    roomId: string,
+    messageId: string,
+    correctedReply: string,
+    incomingText?: string
+  ) => Promise<{ learnedToneName: string | null }>;
   onSaveBridgeSettings: (patch: { collectUnknownRooms?: boolean }) => Promise<void>;
   onSimulated: (result: IncomingSimulationResult) => void;
   onGoToQueue: () => void;
@@ -78,6 +84,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
   onClearMemory,
   onLearnRoomMemory,
   onDeleteMessage,
+  onCorrectMessage,
   onSaveBridgeSettings,
   onSimulated,
   onGoToQueue,
@@ -100,6 +107,11 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [lastResult, setLastResult] = useState<IncomingSimulationResult | null>(null);
   const [showWebhookJson, setShowWebhookJson] = useState(false);
+  const [showInsights, setShowInsights] = useState(false);
+  const [correctingMsgId, setCorrectingMsgId] = useState<string | null>(null);
+  const [correctionDraft, setCorrectionDraft] = useState('');
+  const [savingCorrection, setSavingCorrection] = useState(false);
+  const [correctionNotice, setCorrectionNotice] = useState<string | null>(null);
 
   // Realistic reply delay (대답 텀) & split bubble streaming state
   const [simulateDelay, setSimulateDelay] = useState(true);
@@ -153,6 +165,9 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
     setIsGroupChat(selectedRoom.roomType === 'group');
     setSenderName(selectedRoom.roomType === 'group' ? '이수진' : selectedRoom.roomKey);
     setError(null);
+    setCorrectingMsgId(null);
+    setCorrectionDraft('');
+    setCorrectionNotice(null);
 
     let active = true;
     setLoadingMessages(true);
@@ -373,10 +388,47 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
     clearAllTimers();
     setError(null);
     setLearnNotice(null);
+    setCorrectionNotice(null);
+    setCorrectingMsgId(null);
     await onClearMemory(selectedRoom.id);
     setMessages([]);
     setLastResult(null);
     setNotifShadePreview(null);
+  };
+
+  const handleSaveMessageCorrection = async (msg: ChatMessage, msgIndex: number) => {
+    if (!selectedRoom) return;
+    const trimmed = correctionDraft.trim();
+    if (!trimmed) return;
+
+    let nearestIncoming: string | undefined;
+    for (let i = msgIndex - 1; i >= 0; i--) {
+      if (messages[i]?.direction === 'incoming') {
+        nearestIncoming = messages[i].content;
+        break;
+      }
+    }
+
+    setSavingCorrection(true);
+    setError(null);
+    setCorrectionNotice(null);
+    try {
+      const res = await onCorrectMessage(selectedRoom.id, msg.id, trimmed, nearestIncoming);
+      setMessages((prev) =>
+        prev.map((item) => (item.id === msg.id ? { ...item, content: trimmed } : item))
+      );
+      setCorrectingMsgId(null);
+      setCorrectionDraft('');
+      setCorrectionNotice(
+        res.learnedToneName
+          ? `답장을 수정하고 "${res.learnedToneName}" 말투(Few-Shot)에 즉시 반영했습니다.`
+          : '답장이 수정되었습니다.'
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '답장 교정에 실패했습니다.');
+    } finally {
+      setSavingCorrection(false);
+    }
   };
 
   const handleLearnFromChat = async () => {
@@ -652,8 +704,9 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                   </p>
                 </div>
               ) : (
-                messages.map((msg) => {
+                messages.map((msg, msgIndex) => {
                   const isOutgoing = msg.direction === 'outgoing';
+                  const canCorrect = isOutgoing && !msg.id.startsWith('optimistic_') && Boolean(selectedRoom);
                   return (
                     <div
                       key={msg.id}
@@ -680,17 +733,66 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                           {formatTime(msg.createdAt)}
                         </span>
                       </div>
-                      <span className="mt-1 text-[11px] text-slate-500">
-                        {msg.status === 'auto_sent' && isOutgoing && '자동 전송됨'}
-                        {msg.status === 'approved_sent' && isOutgoing && '승인 후 전송됨'}
-                        {msg.status === 'pending_dispatch' && isOutgoing && '모바일 전송 대기 중'}
-                        {msg.status === 'dispatch_failed' && isOutgoing && (
-                          <span className="text-red-600 font-medium">모바일 전송 실패</span>
+
+                      <div className="mt-1 flex items-center gap-2 text-[11px] text-slate-500">
+                        <span>
+                          {msg.status === 'auto_sent' && isOutgoing && '자동 전송됨'}
+                          {msg.status === 'approved_sent' && isOutgoing && '승인 후 전송됨'}
+                          {msg.status === 'pending_dispatch' && isOutgoing && '모바일 전송 대기 중'}
+                          {msg.status === 'dispatch_failed' && isOutgoing && (
+                            <span className="text-red-600 font-medium">모바일 전송 실패</span>
+                          )}
+                          {msg.status === 'pending_approval' && '승인 대기함으로 이동됨'}
+                          {msg.status === 'ignored' && '미응답 (기억용 저장)'}
+                          {msg.status === 'dismissed' && '무시 처리됨'}
+                        </span>
+                        {canCorrect && correctingMsgId !== msg.id && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCorrectingMsgId(msg.id);
+                              setCorrectionDraft(msg.content);
+                              setCorrectionNotice(null);
+                            }}
+                            className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-white/80 hover:text-slate-900"
+                          >
+                            <Edit3 className="h-3 w-3" aria-hidden="true" />
+                            <span>교정</span>
+                          </button>
                         )}
-                        {msg.status === 'pending_approval' && '승인 대기함으로 이동됨'}
-                        {msg.status === 'ignored' && '미응답 (기억용 저장)'}
-                        {msg.status === 'dismissed' && '무시 처리됨'}
-                      </span>
+                      </div>
+
+                      {canCorrect && correctingMsgId === msg.id && (
+                        <div className="mt-1.5 w-full max-w-sm rounded-lg border border-slate-200 bg-white p-2.5 space-y-2">
+                          <textarea
+                            rows={2}
+                            value={correctionDraft}
+                            onChange={(e) => setCorrectionDraft(e.target.value)}
+                            placeholder="내가 실제로 보낼 답장으로 고치면 말투(Few-Shot)에 바로 학습됩니다"
+                            className="w-full rounded border border-slate-200 px-2.5 py-1.5 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
+                          />
+                          <div className="flex items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setCorrectingMsgId(null);
+                                setCorrectionDraft('');
+                              }}
+                              className="rounded px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-100"
+                            >
+                              취소
+                            </button>
+                            <button
+                              type="button"
+                              disabled={savingCorrection || !correctionDraft.trim()}
+                              onClick={() => handleSaveMessageCorrection(msg, msgIndex)}
+                              className="rounded bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                            >
+                              {savingCorrection ? '반영 중...' : '수정 & 말투 학습'}
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   );
                 })
@@ -726,79 +828,154 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
             </div>
           )}
 
+          {correctionNotice && (
+            <div className="flex items-center justify-between gap-2 border-t border-emerald-200 bg-emerald-50 px-5 py-2 text-xs text-emerald-900">
+              <span className="font-medium">{correctionNotice}</span>
+              <button
+                type="button"
+                onClick={() => setCorrectionNotice(null)}
+                className="text-emerald-700 hover:text-emerald-950"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
           {/* Action Banner after simulation */}
           {lastResult && delayRemainingMs === 0 && (
-            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-slate-50 px-5 py-2.5 text-xs">
-              <div className="flex items-center gap-2">
-                {lastResult.action === 'reply' && (
-                  <>
-                    <CheckCircle2 className="h-4 w-4 text-emerald-600" aria-hidden="true" />
-                    <span className="font-medium text-slate-800">
-                      자동 답장 완료 · {lastResult.replyBubbles.length}개 말풍선 전송
-                      {lastResult.keepNotifRecord ? ' · 알림창 기록 유지됨' : ''}
-                    </span>
-                  </>
-                )}
-                {lastResult.action === 'queued' && (
-                  <>
-                    <Clock className="h-4 w-4 text-amber-600" aria-hidden="true" />
-                    <span className="font-medium text-slate-800">
-                      {lastResult.downgradeReason
-                        ? lastResult.downgradeReason
-                        : '승인 대기함에 AI 초안이 등록되었습니다'}
-                    </span>
-                  </>
-                )}
-                {lastResult.action === 'not_collected' && (
-                  <>
-                    <Slash className="h-4 w-4 text-slate-500" aria-hidden="true" />
-                    <span className="font-medium text-slate-700">
-                      수집 모드 OFF 상태라 미등록 방이 페르소나에 추가되지 않았습니다
-                    </span>
-                  </>
-                )}
-                {lastResult.action === 'keyword_skipped' && (
-                  <>
-                    <Slash className="h-4 w-4 text-slate-500" aria-hidden="true" />
-                    <span className="font-medium text-slate-700">
-                      호출 키워드가 포함되지 않아 답장하지 않고 기억만 저장했습니다
-                    </span>
-                  </>
-                )}
-                {lastResult.action === 'ignored_media' && (
-                  <>
-                    <Slash className="h-4 w-4 text-slate-500" aria-hidden="true" />
-                    <span className="font-medium text-slate-700">
-                      사진/이모티콘 전용 알림 필터에 의해 무시되었습니다
-                    </span>
-                  </>
-                )}
-                {(lastResult.action === 'ignore' || lastResult.action === 'cooldown') && (
-                  <>
-                    <Slash className="h-4 w-4 text-slate-500" aria-hidden="true" />
-                    <span className="font-medium text-slate-700">
-                      {lastResult.action === 'cooldown'
-                        ? '연속 답장 방지 쿨다운으로 건너뛰었습니다'
-                        : '현재 자동응답이 꺼져 있어 답장을 보내지 않았습니다'}
-                    </span>
-                  </>
-                )}
+            <div className="border-t border-slate-200 bg-slate-50 px-5 py-2.5 text-xs space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  {lastResult.action === 'reply' && (
+                    <>
+                      <CheckCircle2 className="h-4 w-4 text-emerald-600" aria-hidden="true" />
+                      <span className="font-medium text-slate-800">
+                        자동 답장 완료 · {lastResult.replyBubbles.length}개 말풍선 전송
+                        {lastResult.keepNotifRecord ? ' · 알림창 기록 유지됨' : ''}
+                      </span>
+                    </>
+                  )}
+                  {lastResult.action === 'queued' && (
+                    <>
+                      <Clock className="h-4 w-4 text-amber-600" aria-hidden="true" />
+                      <span className="font-medium text-slate-800">
+                        {lastResult.downgradeReason
+                          ? lastResult.downgradeReason
+                          : '승인 대기함에 AI 초안이 등록되었습니다'}
+                      </span>
+                    </>
+                  )}
+                  {lastResult.action === 'not_collected' && (
+                    <>
+                      <Slash className="h-4 w-4 text-slate-500" aria-hidden="true" />
+                      <span className="font-medium text-slate-700">
+                        수집 모드 OFF 상태라 미등록 방이 페르소나에 추가되지 않았습니다
+                      </span>
+                    </>
+                  )}
+                  {lastResult.action === 'keyword_skipped' && (
+                    <>
+                      <Slash className="h-4 w-4 text-slate-500" aria-hidden="true" />
+                      <span className="font-medium text-slate-700">
+                        호출 키워드가 포함되지 않아 답장하지 않고 기억만 저장했습니다
+                      </span>
+                    </>
+                  )}
+                  {lastResult.action === 'ignored_media' && (
+                    <>
+                      <Slash className="h-4 w-4 text-slate-500" aria-hidden="true" />
+                      <span className="font-medium text-slate-700">
+                        사진/이모티콘 전용 알림 필터에 의해 무시되었습니다
+                      </span>
+                    </>
+                  )}
+                  {(lastResult.action === 'ignore' || lastResult.action === 'cooldown') && (
+                    <>
+                      <Slash className="h-4 w-4 text-slate-500" aria-hidden="true" />
+                      <span className="font-medium text-slate-700">
+                        {lastResult.action === 'cooldown'
+                          ? '연속 답장 방지 쿨다운으로 건너뛰었습니다'
+                          : '현재 자동응답이 꺼져 있어 답장을 보내지 않았습니다'}
+                      </span>
+                    </>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-3">
+                  {lastResult.replyInsights && (
+                    <button
+                      type="button"
+                      onClick={() => setShowInsights((v) => !v)}
+                      className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-semibold transition-colors ${
+                        showInsights
+                          ? 'border-slate-900 bg-slate-900 text-white'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      <Brain className="h-3 w-3" aria-hidden="true" />
+                      <span>
+                        상황·기억 판단 (기억 {lastResult.replyInsights.usedMemories.length}건)
+                      </span>
+                    </button>
+                  )}
+                  <span className="font-mono tabular-nums text-slate-500">
+                    {lastResult.latencyMs}ms
+                  </span>
+                  {lastResult.action === 'queued' && (
+                    <button
+                      type="button"
+                      onClick={onGoToQueue}
+                      className="font-semibold text-amber-700 underline underline-offset-2 hover:text-amber-800"
+                    >
+                      승인 대기함에서 확인 →
+                    </button>
+                  )}
+                </div>
               </div>
 
-              <div className="flex items-center gap-3">
-                <span className="font-mono tabular-nums text-slate-500">
-                  {lastResult.latencyMs}ms
-                </span>
-                {lastResult.action === 'queued' && (
-                  <button
-                    type="button"
-                    onClick={onGoToQueue}
-                    className="font-semibold text-amber-700 underline underline-offset-2 hover:text-amber-800"
-                  >
-                    승인 대기함에서 확인 →
-                  </button>
-                )}
-              </div>
+              {showInsights && lastResult.replyInsights && (
+                <div className="rounded-lg border border-slate-200 bg-white p-3 text-[11px] leading-relaxed text-slate-700 space-y-1">
+                  <div>
+                    <span className="font-semibold text-slate-900">1단계 상황·의미 계획:</span>{' '}
+                    {lastResult.replyInsights.situationAnalysis}
+                    {lastResult.replyInsights.coreMeaning ? (
+                      <span className="text-slate-600">
+                        {' '}
+                        → 핵심 뜻: &ldquo;{lastResult.replyInsights.coreMeaning}&rdquo;
+                      </span>
+                    ) : null}
+                  </div>
+                  <div>
+                    <span className="font-semibold text-slate-900">답장 전략:</span>{' '}
+                    {lastResult.replyInsights.replyIntent}
+                  </div>
+                  <div>
+                    <span className="font-semibold text-slate-900">기억 사용 판단:</span>{' '}
+                    {lastResult.replyInsights.memoryDecision}{' '}
+                    <span className="text-slate-500">
+                      (
+                      {lastResult.replyInsights.usedMemories.length > 0
+                        ? lastResult.replyInsights.usedMemories.map((m) => m.title).join(', ')
+                        : '주입 없음 0건'}
+                      )
+                    </span>
+                  </div>
+                  <div className="text-slate-500">
+                    2단계 말투 채점:{' '}
+                    {lastResult.replyInsights.candidateCount
+                      ? `후보 ${lastResult.replyInsights.candidateCount}개 중 스타일 점수 ${lastResult.replyInsights.selectedStyleScore ?? 0}점 선택 · `
+                      : ''}
+                    참고 대화쌍 {lastResult.replyInsights.matchedPairsCount}건
+                    {lastResult.replyInsights.usedAntiExamplesCount
+                      ? ` · DPO 반례 ${lastResult.replyInsights.usedAntiExamplesCount}건`
+                      : ''}{' '}
+                    ·{' '}
+                    {lastResult.replyInsights.retrievalMethod === 'semantic'
+                      ? '의미 기반(Embedding)'
+                      : '어휘 유사도'}
+                  </div>
+                </div>
+              )}
             </div>
           )}
 

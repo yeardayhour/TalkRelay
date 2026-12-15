@@ -15,7 +15,11 @@ import type { ChatMessage, QueueItem } from '../types.ts';
 interface ApprovalQueueViewProps {
   queue: QueueItem[];
   logs: ChatMessage[];
-  onApprove: (id: string, finalReply: string) => Promise<void>;
+  onApprove: (
+    id: string,
+    finalReply: string,
+    learnFromEdit?: boolean
+  ) => Promise<{ learnedToneName?: string | null } | void>;
   onRegenerate: (id: string, extraInstruction?: string) => Promise<void>;
   onDismiss: (id: string) => Promise<void>;
   onSimulateDispatch: (id: string) => Promise<void>;
@@ -61,9 +65,11 @@ export const ApprovalQueueView: React.FC<ApprovalQueueViewProps> = ({
 }) => {
   const [subTab, setSubTab] = useState<'pending' | 'logs' | 'history'>('pending');
   const [draftEdits, setDraftEdits] = useState<Record<string, string>>({});
+  const [learnEditMap, setLearnEditMap] = useState<Record<string, boolean>>({});
   const [regenHints, setRegenHints] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
 
   const activeItems = useMemo(
@@ -139,6 +145,13 @@ export const ApprovalQueueView: React.FC<ApprovalQueueViewProps> = ({
         <div className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800">
           <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" aria-hidden="true" />
           <span>{error}</span>
+        </div>
+      )}
+
+      {notice && (
+        <div className="flex items-start gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">
+          <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" aria-hidden="true" />
+          <span>{notice}</span>
         </div>
       )}
 
@@ -239,65 +252,94 @@ export const ApprovalQueueView: React.FC<ApprovalQueueViewProps> = ({
                         />
 
                         {item.status === 'pending' ? (
-                          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                            <div className="flex items-center gap-2">
-                              <input
-                                type="text"
-                                value={regenHints[item.id] ?? ''}
-                                onChange={(e) =>
-                                  setRegenHints((prev) => ({
-                                    ...prev,
-                                    [item.id]: e.target.value,
-                                  }))
-                                }
-                                placeholder="재생성 힌트 (예: 더 짧게, 더 정중하게)"
-                                className="w-52 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-800 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
-                              />
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() =>
-                                  handleAction(item.id, async () => {
-                                    await onRegenerate(item.id, regenHints[item.id]);
-                                    setDraftEdits((prev) => {
-                                      const copy = { ...prev };
-                                      delete copy[item.id];
-                                      return copy;
-                                    });
-                                  })
-                                }
-                                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50"
-                              >
-                                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                                <span>다시 생성</span>
-                              </button>
-                            </div>
+                          <div className="space-y-2 pt-1">
+                            {draftValue.trim() !== item.aiDraft.trim() && (
+                              <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-amber-900">
+                                <input
+                                  type="checkbox"
+                                  checked={learnEditMap[item.id] !== false}
+                                  onChange={(e) =>
+                                    setLearnEditMap((prev) => ({
+                                      ...prev,
+                                      [item.id]: e.target.checked,
+                                    }))
+                                  }
+                                  className="h-3.5 w-3.5 rounded border-slate-300 accent-slate-900"
+                                />
+                                <span>수정한 답장을 내 말투(Few-Shot 대화쌍)에 자동 학습하기</span>
+                              </label>
+                            )}
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2">
+                                <input
+                                  type="text"
+                                  value={regenHints[item.id] ?? ''}
+                                  onChange={(e) =>
+                                    setRegenHints((prev) => ({
+                                      ...prev,
+                                      [item.id]: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="재생성 힌트 (예: 더 짧게, 더 정중하게)"
+                                  className="w-52 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs text-slate-800 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() =>
+                                    handleAction(item.id, async () => {
+                                      setNotice(null);
+                                      await onRegenerate(item.id, regenHints[item.id]);
+                                      setDraftEdits((prev) => {
+                                        const copy = { ...prev };
+                                        delete copy[item.id];
+                                        return copy;
+                                      });
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50"
+                                >
+                                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                                  <span>다시 생성</span>
+                                </button>
+                              </div>
 
-                            <div className="flex items-center gap-2">
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() =>
-                                  handleAction(item.id, () => onDismiss(item.id))
-                                }
-                                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 hover:text-red-700 disabled:opacity-50"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                                <span>무시</span>
-                              </button>
-                              <button
-                                type="button"
-                                disabled={isBusy || !draftValue.trim()}
-                                onClick={() =>
-                                  handleAction(item.id, () =>
-                                    onApprove(item.id, draftValue.trim())
-                                  )
-                                }
-                                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-slate-800 disabled:opacity-50"
-                              >
-                                <Send className="h-3.5 w-3.5" aria-hidden="true" />
-                                <span>답장 승인</span>
-                              </button>
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() =>
+                                    handleAction(item.id, () => onDismiss(item.id))
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 hover:text-red-700 disabled:opacity-50"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                  <span>무시</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isBusy || !draftValue.trim()}
+                                  onClick={() =>
+                                    handleAction(item.id, async () => {
+                                      setNotice(null);
+                                      const res = await onApprove(
+                                        item.id,
+                                        draftValue.trim(),
+                                        learnEditMap[item.id] !== false
+                                      );
+                                      if (res && res.learnedToneName) {
+                                        setNotice(
+                                          `답장을 승인했고, 수정하신 표현을 "${res.learnedToneName}" 말투 대화쌍에 자동 학습했습니다.`
+                                        );
+                                      }
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-slate-800 disabled:opacity-50"
+                                >
+                                  <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                                  <span>답장 승인</span>
+                                </button>
+                              </div>
                             </div>
                           </div>
                         ) : (

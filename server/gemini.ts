@@ -1,9 +1,12 @@
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import crypto from 'node:crypto';
+import { GoogleGenAI } from '@google/genai';
+import { getCachedEmbeddings, saveCachedEmbeddings } from './db.ts';
 import {
   DEFAULT_TONE_SETTINGS,
   type ChatMessage,
   type MemoryCategory,
   type PersonaMemory,
+  type ReplyInsights,
   type Room,
   type SplitLevel,
   type ToneConversationPair,
@@ -13,6 +16,7 @@ import {
 
 const MODEL_NAME = 'gemini-4-hydrogen';
 const FALLBACK_MODEL_NAME = 'gemini-3.5-flash-lite';
+const EMBEDDING_MODEL_NAME = 'gemini-embedding-2';
 
 const STANDALONE_SHORT_TOKENS = new Set([
   '?',
@@ -83,6 +87,23 @@ const HARSH_PROFANITY_FOR_MILD = [
   /새기/,
 ];
 
+const AI_SLOP_PATTERNS = [
+  /그렇구나[!.]?$/,
+  /재밌어\s*보이네/,
+  /좋은\s*생각이[야네]/,
+  /언제든지\s*말해/,
+  /도움이\s*되/,
+  /응원할게/,
+  /화이팅[!]+/,
+  /무슨\s*일\s*있어\?$/,
+];
+
+const POLITE_ENDING_REGEX =
+  /(?:입니다|습니다|세요|해요|드려요|할게요|이에요|예요|군요|네요|드릴게요|있어요|없어요|같아요|잖아요|거든요|인가요|할까요|볼까요)[.!?~\s]*$/;
+
+const FOLLOWUP_ANAPHORA_REGEX =
+  /^(?:그거|저거|이거|그게|저게|이게|그건|그때|거기|걔|쟤|왜|어때|어떰|진짜|레알|ㄹㅇ|ㅇㅇ|ㄴㄴ|헐|음|그래서|글고|그리고|아니|근데)\b|[?？]{1,3}$/;
+
 let cachedAiClient: { apiKey: string; client: GoogleGenAI } | null = null;
 
 function getAiClient(): GoogleGenAI {
@@ -102,7 +123,7 @@ function getAiClient(): GoogleGenAI {
   const client = new GoogleGenAI({
     apiKey,
     httpOptions: {
-      timeout: 20000,
+      timeout: 22000,
       headers: {
         'User-Agent': 'aistudio-build',
       },
@@ -138,30 +159,60 @@ function isTransientHighDemandError(err: unknown): boolean {
   );
 }
 
-async function generateWithModelFallback(
+function withTimeout<T>(promise: Promise<T>, ms: number, label = 'Timeout'): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(`${label} after ${ms}ms`);
+      err.name = 'TimeoutError';
+      reject(err);
+    }, ms);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+async function runInteractionWithFallback(
   ai: GoogleGenAI,
   params: {
-    contents: string;
-    config: Record<string, unknown>;
+    input: string;
+    systemInstruction: string;
+    schema?: Record<string, unknown>;
     primaryTimeoutMs?: number;
     fallbackTimeoutMs?: number;
     preferFastModel?: boolean;
+    thinkingLevel?: 'low' | 'medium';
   }
 ): Promise<{ text: string; modelUsed: string }> {
-  const primaryTimeoutMs = params.primaryTimeoutMs ?? 7500;
-  const fallbackTimeoutMs = params.fallbackTimeoutMs ?? 8500;
+  const primaryTimeoutMs = params.primaryTimeoutMs ?? 9000;
+  const fallbackTimeoutMs = params.fallbackTimeoutMs ?? 9000;
+
+  const responseFormat = params.schema
+    ? {
+        type: 'text' as const,
+        mime_type: 'application/json',
+        schema: params.schema,
+      }
+    : undefined;
 
   if (params.preferFastModel) {
     try {
-      const fastResponse = await ai.models.generateContent({
-        model: FALLBACK_MODEL_NAME,
-        contents: params.contents,
-        config: {
-          ...params.config,
-          abortSignal: AbortSignal.timeout(Math.min(6500, fallbackTimeoutMs)),
-        },
-      });
-      return { text: (fastResponse.text ?? '').trim(), modelUsed: FALLBACK_MODEL_NAME };
+      const fastInteraction = await withTimeout(
+        ai.interactions.create({
+          model: FALLBACK_MODEL_NAME,
+          input: params.input,
+          system_instruction: params.systemInstruction,
+          ...(responseFormat ? { response_format: responseFormat } : {}),
+          store: false,
+        }),
+        Math.min(7000, fallbackTimeoutMs),
+        'Fast model interaction'
+      );
+      return {
+        text: (fastInteraction.output_text ?? '').trim(),
+        modelUsed: FALLBACK_MODEL_NAME,
+      };
     } catch (err) {
       if (!isTransientHighDemandError(err)) {
         throw err;
@@ -170,35 +221,169 @@ async function generateWithModelFallback(
   }
 
   try {
-    const response = await ai.models.generateContent({
-      model: MODEL_NAME,
-      contents: params.contents,
-      config: {
-        ...params.config,
-        abortSignal: AbortSignal.timeout(primaryTimeoutMs),
-        thinkingConfig: {
-          thinkingLevel: ThinkingLevel.LOW,
+    const interaction = await withTimeout(
+      ai.interactions.create({
+        model: MODEL_NAME,
+        input: params.input,
+        system_instruction: params.systemInstruction,
+        generation_config: {
+          thinking_level: params.thinkingLevel ?? 'low',
         },
-      },
-    });
-    return { text: (response.text ?? '').trim(), modelUsed: MODEL_NAME };
+        ...(responseFormat ? { response_format: responseFormat } : {}),
+        store: false,
+      }),
+      primaryTimeoutMs,
+      'Primary model interaction'
+    );
+    return {
+      text: (interaction.output_text ?? '').trim(),
+      modelUsed: MODEL_NAME,
+    };
   } catch (err) {
     if (!isTransientHighDemandError(err)) {
       throw err;
     }
-    const fallbackResponse = await ai.models.generateContent({
-      model: FALLBACK_MODEL_NAME,
-      contents: params.contents,
-      config: {
-        ...params.config,
-        abortSignal: AbortSignal.timeout(fallbackTimeoutMs),
-      },
-    });
+    const fallbackInteraction = await withTimeout(
+      ai.interactions.create({
+        model: FALLBACK_MODEL_NAME,
+        input: params.input,
+        system_instruction: params.systemInstruction,
+        ...(responseFormat ? { response_format: responseFormat } : {}),
+        store: false,
+      }),
+      fallbackTimeoutMs,
+      'Fallback model interaction'
+    );
     return {
-      text: (fallbackResponse.text ?? '').trim(),
+      text: (fallbackInteraction.output_text ?? '').trim(),
       modelUsed: FALLBACK_MODEL_NAME,
     };
   }
+}
+
+function hashEmbeddingText(text: string): string {
+  return crypto.createHash('sha256').update(text.trim()).digest('hex');
+}
+
+function cosineSimilarity(a: number[], b: number[]): number {
+  if (a.length === 0 || a.length !== b.length) return 0;
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let i = 0; i < a.length; i++) {
+    const va = a[i];
+    const vb = b[i];
+    dot += va * vb;
+    normA += va * va;
+    normB += vb * vb;
+  }
+  const denom = Math.sqrt(normA) * Math.sqrt(normB);
+  return denom === 0 ? 0 : dot / denom;
+}
+
+async function getOrComputeEmbeddings(
+  ai: GoogleGenAI,
+  texts: string[],
+  maxUncachedToCompute = 64,
+  timeoutMs = 3500
+): Promise<Map<string, number[]>> {
+  const cleanTexts = Array.from(new Set(texts.map((t) => t.trim()).filter(Boolean)));
+  if (cleanTexts.length === 0) return new Map();
+
+  const textByHash = new Map<string, string>();
+  const hashes: string[] = [];
+  for (const text of cleanTexts) {
+    const h = hashEmbeddingText(text);
+    if (!textByHash.has(h)) {
+      textByHash.set(h, text);
+      hashes.push(h);
+    }
+  }
+
+  const cached = getCachedEmbeddings(hashes, EMBEDDING_MODEL_NAME);
+  const missingHashes = hashes.filter((h) => !cached.has(h)).slice(0, maxUncachedToCompute);
+
+  if (missingHashes.length > 0) {
+    const missingTexts = missingHashes.map((h) => textByHash.get(h)!);
+    const batchSize = 40;
+    const toSave: Array<{ hash: string; model: string; vector: number[] }> = [];
+
+    try {
+      for (let i = 0; i < missingTexts.length; i += batchSize) {
+        const batchTexts = missingTexts.slice(i, i + batchSize);
+        const batchHashes = missingHashes.slice(i, i + batchSize);
+        const res = await withTimeout(
+          ai.models.embedContent({
+            model: EMBEDDING_MODEL_NAME,
+            contents: batchTexts,
+          }),
+          timeoutMs,
+          'Embedding computation'
+        );
+        const embeddings = res.embeddings ?? [];
+        for (let j = 0; j < batchHashes.length; j++) {
+          const vec = embeddings[j]?.values;
+          if (Array.isArray(vec) && vec.length > 0) {
+            cached.set(batchHashes[j], vec);
+            toSave.push({ hash: batchHashes[j], model: EMBEDDING_MODEL_NAME, vector: vec });
+          }
+        }
+      }
+      if (toSave.length > 0) {
+        saveCachedEmbeddings(toSave);
+      }
+    } catch {
+      // Fall back gracefully to whatever vectors we have + lexical matching
+    }
+  }
+
+  const result = new Map<string, number[]>();
+  for (const [h, text] of textByHash.entries()) {
+    const vec = cached.get(h);
+    if (vec) result.set(text, vec);
+  }
+  return result;
+}
+
+export async function warmToneEmbeddings(toneProfile: ToneProfile): Promise<void> {
+  try {
+    const ai = getAiClient();
+    const pairTexts = (toneProfile.conversationPairs ?? [])
+      .slice(0, 260)
+      .flatMap((p) =>
+        p.rejectedReply?.trim()
+          ? [formatPairForEmbedding(p), p.reply.trim(), p.rejectedReply.trim()]
+          : [formatPairForEmbedding(p), p.reply.trim()]
+      );
+    const sampleTexts = (toneProfile.sampleMessages ?? []).slice(0, 90).map((s) => s.trim());
+    const allTexts = [...pairTexts, ...sampleTexts].filter(Boolean);
+    if (allTexts.length > 0) {
+      await getOrComputeEmbeddings(ai, allTexts, 200, 8000);
+    }
+  } catch {
+    // Non-blocking background warmup
+  }
+}
+
+export async function warmMemoryEmbeddings(memories: PersonaMemory[]): Promise<void> {
+  try {
+    const ai = getAiClient();
+    const memTexts = memories.slice(0, 120).map((m) => formatMemoryForEmbedding(m));
+    if (memTexts.length > 0) {
+      await getOrComputeEmbeddings(ai, memTexts, 80, 6000);
+    }
+  } catch {
+    // Non-blocking background warmup
+  }
+}
+
+function formatPairForEmbedding(pair: ToneConversationPair): string {
+  return `상대: ${pair.incoming.replace(/\s+/g, ' ').trim()}`;
+}
+
+function formatMemoryForEmbedding(memory: PersonaMemory): string {
+  const kw = memory.keywords.length > 0 ? ` (${memory.keywords.join(', ')})` : '';
+  return `${memory.title}: ${memory.fact}${kw}`;
 }
 
 function normalizeForSimilarity(text: string): string {
@@ -233,27 +418,214 @@ function jaccardSimilarity(a: string, b: string): number {
   return union === 0 ? 0 : intersection / union;
 }
 
-function selectRelevantPairs(
-  pairs: ToneConversationPair[],
-  incomingText: string,
-  recentOutgoingTurns: string[],
-  maxPairs = 8
-): ToneConversationPair[] {
-  if (pairs.length === 0) return [];
-  const recentNorms = recentOutgoingTurns.map(normalizeForSimilarity).filter(Boolean);
+export interface StyleDna {
+  sampleCount: number;
+  isPredominantlyBanmal: boolean;
+  isPredominantlyPolite: boolean;
+  medianChars: number;
+  p75Chars: number;
+  multiBubbleRatePct: number;
+  kkRatePct: number;
+  exclaimRatePct: number;
+  questionRatePct: number;
+  periodEndRatePct: number;
+  noSpaceRatePct: number;
+  topEndings: string[];
+  topShortReactions: string[];
+}
 
-  const scored = pairs.map((pair, idx) => {
+export function computeStyleDna(
+  sampleMessages: string[],
+  conversationPairs: ToneConversationPair[]
+): StyleDna | null {
+  const rawUtterances: string[] = [];
+  for (const s of sampleMessages) {
+    for (const line of s.split(/\r?\n/)) {
+      const clean = line.trim();
+      if (clean) rawUtterances.push(clean);
+    }
+  }
+  for (const p of conversationPairs) {
+    for (const line of p.reply.split(/\r?\n/)) {
+      const clean = line.trim();
+      if (clean) rawUtterances.push(clean);
+    }
+  }
+
+  const utterances = Array.from(new Set(rawUtterances));
+  if (utterances.length < 3) return null;
+
+  const lengths = utterances.map((u) => u.length).sort((a, b) => a - b);
+  const medianChars = lengths[Math.floor(lengths.length * 0.5)] ?? 10;
+  const p75Chars = lengths[Math.floor(lengths.length * 0.75)] ?? 16;
+
+  const pairReplies = conversationPairs.map((p) => p.reply.trim()).filter(Boolean);
+  const multiBubbleCount = pairReplies.filter((r) => r.includes('\n')).length;
+  const multiBubbleRatePct =
+    pairReplies.length > 0 ? Math.round((multiBubbleCount / pairReplies.length) * 100) : 0;
+
+  const politeCount = utterances.filter((u) => POLITE_ENDING_REGEX.test(u)).length;
+  const politeRatio = politeCount / utterances.length;
+  const isPredominantlyBanmal = politeRatio < 0.12;
+  const isPredominantlyPolite = politeRatio >= 0.45;
+
+  const kkRatePct = Math.round(
+    (utterances.filter((u) => /ㅋ/.test(u)).length / utterances.length) * 100
+  );
+  const exclaimRatePct = Math.round(
+    (utterances.filter((u) => u.includes('!')).length / utterances.length) * 100
+  );
+  const questionRatePct = Math.round(
+    (utterances.filter((u) => u.includes('?')).length / utterances.length) * 100
+  );
+  const periodEndRatePct = Math.round(
+    (utterances.filter((u) => /\.$/.test(u)).length / utterances.length) * 100
+  );
+  const longEnough = utterances.filter((u) => u.length >= 6);
+  const noSpaceRatePct =
+    longEnough.length > 0
+      ? Math.round((longEnough.filter((u) => !u.includes(' ')).length / longEnough.length) * 100)
+      : 0;
+
+  const endingPatterns: Array<{ label: string; regex: RegExp }> = [
+    { label: '~임/~함/~음', regex: /[임함음됨봄감줌봄](?:[ㅋㅎ?!.]*)$/ },
+    { label: '~냐/~니', regex: /[냐니](?:[ㅋㅎ?!.]*)$/ },
+    { label: '~듯', regex: /듯(?:[ㅋㅎ?!.]*)$/ },
+    { label: '~거든', regex: /거든(?:[ㅋㅎ?!.]*)$/ },
+    { label: '~는데/~ㄴ데', regex: /(?:는데|ㄴ데|은데)(?:[ㅋㅎ?!.]*)$/ },
+    { label: '~지/~쥬', regex: /[지쥬](?:[ㅋㅎ?!.]*)$/ },
+    { label: '~잖아', regex: /잖아(?:[ㅋㅎ?!.]*)$/ },
+    { label: '~가/~나', regex: /(?:인가|건가|뭔가|나)(?:[ㅋㅎ?!.]*)$/ },
+    { label: '~어/~아', regex: /[어아여](?:[ㅋㅎ?!.]*)$/ },
+    { label: '~요/~죠', regex: /[요죠](?:[ㅋㅎ?!.]*)$/ },
+  ];
+
+  const endingCounts = endingPatterns
+    .map((ep) => ({
+      label: ep.label,
+      count: utterances.filter((u) => ep.regex.test(u)).length,
+    }))
+    .filter((e) => e.count >= 2)
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 5)
+    .map((e) => e.label);
+
+  const shortMap = new Map<string, number>();
+  for (const r of rawUtterances) {
+    if (r.length <= 6) {
+      shortMap.set(r, (shortMap.get(r) ?? 0) + 1);
+    }
+  }
+  const topShortReactions = Array.from(shortMap.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 8)
+    .map(([tok]) => tok);
+
+  return {
+    sampleCount: utterances.length,
+    isPredominantlyBanmal,
+    isPredominantlyPolite,
+    medianChars,
+    p75Chars,
+    multiBubbleRatePct,
+    kkRatePct,
+    exclaimRatePct,
+    questionRatePct,
+    periodEndRatePct,
+    noSpaceRatePct,
+    topEndings: endingCounts,
+    topShortReactions,
+  };
+}
+
+function formatStyleDnaBlock(dna: StyleDna | null): string {
+  if (!dna) return '';
+  const register = dna.isPredominantlyBanmal
+    ? '확실한 반말 위주 (존댓말·해요체 절대 금지)'
+    : dna.isPredominantlyPolite
+      ? '존댓말(해요체/합쇼체) 위주'
+      : '반말/존댓말 혼합';
+
+  const lines: string[] = [
+    `[실측된 내 카톡 문체 지문 (${dna.sampleCount}개 발화 통계)]`,
+    `- 기본 화법: ${register}`,
+    `- 실제 말풍선 길이: 중앙값 ${dna.medianChars}자 / 상위 75% ${dna.p75Chars}자 (이 길이를 훨씬 넘기는 장문 설명 금지)`,
+    `- 빈도 통계: 연속 말풍선 분할 ${dna.multiBubbleRatePct}%, ㅋㅋ 포함 ${dna.kkRatePct}%, 느낌표(!) ${dna.exclaimRatePct}%, 물음표(?) ${dna.questionRatePct}%, 마침표(.) 끝맺음 ${dna.periodEndRatePct}%`,
+  ];
+  if (dna.noSpaceRatePct >= 25) {
+    lines.push(`- 띄어쓰기 습관: 짧은 구어체에서 띄어쓰기 생략 빈도 높음 (${dna.noSpaceRatePct}%)`);
+  }
+  if (dna.topEndings.length > 0) {
+    lines.push(`- 실제 자주 쓰는 종결어미: ${dna.topEndings.join(', ')}`);
+  }
+  if (dna.topShortReactions.length > 0) {
+    lines.push(`- 실제 자주 쓰는 짧은 반응어: ${dna.topShortReactions.map((t) => `"${t}"`).join(', ')}`);
+  }
+  if (dna.exclaimRatePct <= 5) {
+    lines.push('- 금지 기호: 느낌표(!)는 평소 거의 안 쓰므로 감탄사 뒤에 !를 붙이지 말 것');
+  }
+  if (dna.periodEndRatePct <= 5) {
+    lines.push('- 금지 기호: 문장 끝에 마침표(.)를 찍어 딱딱하게 끝내지 말 것');
+  }
+  return lines.join('\n');
+}
+
+async function selectRelevantPairsSemantic(params: {
+  ai: GoogleGenAI;
+  pairs: ToneConversationPair[];
+  incomingText: string;
+  recentContextLines: string[];
+  recentOutgoingTurns: string[];
+  maxPairs?: number;
+}): Promise<{
+  selected: ToneConversationPair[];
+  antiExamples: ToneConversationPair[];
+  method: 'semantic' | 'lexical';
+}> {
+  const maxPairs = params.maxPairs ?? 12;
+  if (params.pairs.length === 0) {
+    return { selected: [], antiExamples: [], method: 'lexical' };
+  }
+
+  const recentNorms = params.recentOutgoingTurns.map(normalizeForSimilarity).filter(Boolean);
+  const queryContext =
+    params.recentContextLines.length > 0
+      ? `직전 흐름: ${params.recentContextLines.slice(-2).join(' / ')} | 상대: ${params.incomingText}`
+      : `상대: ${params.incomingText}`;
+
+  const pairEmbedTexts = params.pairs.slice(0, 260).map((p) => formatPairForEmbedding(p));
+  const embeddings = await getOrComputeEmbeddings(
+    params.ai,
+    [queryContext, ...pairEmbedTexts],
+    48,
+    3200
+  );
+  const queryVec = embeddings.get(queryContext);
+  const usedSemantic = Boolean(queryVec && embeddings.size > 1);
+
+  const scored = params.pairs.map((pair, idx) => {
     const replyNorm = normalizeForSimilarity(pair.reply);
     const repeatsRecent = recentNorms.some((r) => r && replyNorm && r === replyNorm);
-    const sim = jaccardSimilarity(pair.incoming, incomingText);
-    return { pair, idx, score: repeatsRecent ? -1 : sim };
+    const lexSim = jaccardSimilarity(pair.incoming, params.incomingText);
+    const pairText = formatPairForEmbedding(pair);
+    const pairVec = embeddings.get(pairText);
+    const cosSim = queryVec && pairVec ? cosineSimilarity(queryVec, pairVec) : 0;
+    const isCorrectionLearned = pair.note === '교정 학습' || pair.note === '승인 수정 학습';
+
+    const combinedScore = repeatsRecent
+      ? -1
+      : (usedSemantic ? cosSim * 0.78 + lexSim * 0.22 : lexSim) +
+        (isCorrectionLearned ? 0.14 : 0);
+
+    return { pair, idx, score: combinedScore };
   });
 
   scored.sort((a, b) => b.score - a.score);
-  const topRelevant = scored.slice(0, Math.min(5, maxPairs)).map((s) => s.pair);
+  const topCount = Math.min(8, maxPairs);
+  const topRelevant = scored.slice(0, topCount).map((s) => s.pair);
   const pickedIds = new Set(topRelevant.map((p) => p.id));
 
-  // Add a few diverse baseline pairs from remaining items for broader style coverage
+  // Add diverse baseline examples for broad style anchoring
   const remaining = scored.filter((s) => !pickedIds.has(s.pair.id) && s.score >= 0);
   const step = Math.max(1, Math.floor(remaining.length / Math.max(1, maxPairs - topRelevant.length)));
   const diverse: ToneConversationPair[] = [];
@@ -261,7 +633,173 @@ function selectRelevantPairs(
     diverse.push(remaining[i].pair);
   }
 
-  return [...topRelevant, ...diverse];
+  // Extract DPO negative preference pairs (rejected AI output -> user-chosen output)
+  const antiExamples = scored
+    .filter(
+      (s) =>
+        Boolean(s.pair.rejectedReply?.trim()) &&
+        s.pair.rejectedReply!.trim() !== s.pair.reply.trim()
+    )
+    .slice(0, 4)
+    .map((s) => s.pair);
+
+  return {
+    selected: [...topRelevant, ...diverse],
+    antiExamples,
+    method: usedSemantic ? 'semantic' : 'lexical',
+  };
+}
+
+async function computeUserStyleCentroid(params: {
+  ai: GoogleGenAI;
+  sampleMessages: string[];
+  pairs: ToneConversationPair[];
+}): Promise<number[] | null> {
+  const pool: string[] = [];
+  // Prioritize user-corrected replies first, then balanced samples/pairs
+  for (const p of params.pairs) {
+    if (p.note === '교정 학습' || p.note === '승인 수정 학습') {
+      const clean = p.reply.replace(/\n+/g, ' ').trim();
+      if (clean.length >= 2) pool.push(clean);
+    }
+  }
+  for (const s of params.sampleMessages) {
+    const clean = s.trim();
+    if (clean.length >= 2) pool.push(clean);
+  }
+  for (const p of params.pairs) {
+    const clean = p.reply.replace(/\n+/g, ' ').trim();
+    if (clean.length >= 2) pool.push(clean);
+  }
+
+  const distinct = Array.from(new Set(pool)).slice(0, 72);
+  if (distinct.length < 4) return null;
+
+  const embeddings = await getOrComputeEmbeddings(params.ai, distinct, 36, 2600);
+  const vectors = Array.from(embeddings.values());
+  if (vectors.length < 3) return null;
+
+  const dim = vectors[0].length;
+  const avg = new Array<number>(dim).fill(0);
+  for (const vec of vectors) {
+    if (vec.length !== dim) continue;
+    for (let i = 0; i < dim; i++) {
+      avg[i] += vec[i];
+    }
+  }
+  let norm = 0;
+  for (let i = 0; i < dim; i++) {
+    avg[i] /= vectors.length;
+    norm += avg[i] * avg[i];
+  }
+  norm = Math.sqrt(norm);
+  if (norm === 0) return null;
+  for (let i = 0; i < dim; i++) {
+    avg[i] /= norm;
+  }
+  return avg;
+}
+
+function isShortFollowUpMessage(text: string): boolean {
+  const clean = text.trim();
+  if (clean.length <= 12) return true;
+  return FOLLOWUP_ANAPHORA_REGEX.test(clean);
+}
+
+async function selectRelevantMemoriesStrict(params: {
+  ai: GoogleGenAI;
+  memories: PersonaMemory[] | undefined;
+  roomId: string | undefined;
+  incomingText: string;
+  contextMessages: ChatMessage[];
+  incomingSender?: string;
+  roomLabel?: string;
+}): Promise<{
+  memories: PersonaMemory[];
+  method: 'semantic' | 'lexical';
+}> {
+  if (!params.memories || params.memories.length === 0) {
+    return { memories: [], method: 'lexical' };
+  }
+
+  const eligible = params.memories.filter(
+    (m) => m.scope === 'global' || (params.roomId && m.scope === params.roomId)
+  );
+  if (eligible.length === 0) return { memories: [], method: 'lexical' };
+
+  const cleanIncoming = params.incomingText.trim();
+  const isFollowUp = isShortFollowUpMessage(cleanIncoming);
+  const immediatePrev = params.contextMessages
+    .slice(-1)
+    .map((m) => m.content.trim())
+    .filter(Boolean)
+    .join(' ');
+
+  // Strict topic query: ONLY current message (plus immediate 1 prior message if follow-up)
+  const lexicalTarget = (isFollowUp && immediatePrev
+    ? `${cleanIncoming} ${immediatePrev}`
+    : cleanIncoming
+  ).toLowerCase();
+
+  const semanticQuery =
+    isFollowUp && immediatePrev
+      ? `이전 말: ${immediatePrev} | 현재 메시지: ${cleanIncoming}`
+      : cleanIncoming;
+
+  const memTexts = eligible.map((m) => formatMemoryForEmbedding(m));
+  const embeddings = await getOrComputeEmbeddings(
+    params.ai,
+    [semanticQuery, ...memTexts],
+    40,
+    2800
+  );
+  const queryVec = embeddings.get(semanticQuery);
+  const usedSemantic = Boolean(queryVec && embeddings.size > 1);
+
+  const candidates: Array<{ memory: PersonaMemory; score: number; passed: boolean }> = [];
+
+  for (const m of eligible) {
+    let keywordHits = 0;
+    for (const kw of m.keywords) {
+      const cleanKw = kw.trim().toLowerCase();
+      if (cleanKw.length >= 2 && lexicalTarget.includes(cleanKw)) {
+        keywordHits++;
+      }
+    }
+    // Also check if the memory title itself (when >= 2 chars) is directly mentioned
+    const titleWords = m.title
+      .toLowerCase()
+      .split(/[\s,·/]+/)
+      .map((w) => w.trim())
+      .filter((w) => w.length >= 2);
+    for (const tw of titleWords) {
+      if (lexicalTarget.includes(tw)) {
+        keywordHits++;
+      }
+    }
+
+    const memVec = embeddings.get(formatMemoryForEmbedding(m));
+    const cosSim = queryVec && memVec ? cosineSimilarity(queryVec, memVec) : 0;
+    const lexSim = jaccardSimilarity(lexicalTarget, `${m.title} ${m.fact}`);
+
+    // Strict relevance gate: NEVER force irrelevant memories into casual chat
+    const passed = usedSemantic
+      ? keywordHits >= 1 || cosSim >= 0.56
+      : keywordHits >= 1 || lexSim >= 0.2;
+
+    const roomBoost = params.roomId && m.scope === params.roomId ? 0.04 : 0;
+    const score = keywordHits * 0.6 + (usedSemantic ? cosSim : lexSim) + roomBoost;
+
+    if (passed) {
+      candidates.push({ memory: m, score, passed });
+    }
+  }
+
+  candidates.sort((a, b) => b.score - a.score);
+  return {
+    memories: candidates.slice(0, 3).map((c) => c.memory),
+    method: usedSemantic ? 'semantic' : 'lexical',
+  };
 }
 
 function extractRecentOutgoingTurns(contextMessages: ChatMessage[], limit = 6): string[] {
@@ -301,7 +839,6 @@ function extractRepeatedBanTokens(recentTurns: string[]): string[] {
       banned.push(tok);
     }
   }
-  // Always include the immediately previous turn's distinct key phrases if >= 2 chars
   const lastTurn = recentTurns[recentTurns.length - 1] ?? '';
   for (const tok of lastTurn.split(/\s+/)) {
     const clean = tok.trim();
@@ -314,93 +851,115 @@ function extractRepeatedBanTokens(recentTurns: string[]): string[] {
 
 function buildToneModerationRules(
   settings: ToneSettings,
-  recentOutgoingTurns: string[]
+  recentOutgoingTurns: string[],
+  dna: StyleDna | null
 ): string {
   const rules: string[] = [];
 
   if (settings.profanityLevel === 'none') {
     rules.push(
-      '- [욕설·비속어 절대 금지] 욕설, 비속어, 공격적 표현(지랄, ㅅㅂ, ㅈㄴ, 새끼, 꺼져, 미친, 개맞을래 등)은 절대 쓰지 말고 무심하고 담백한 반말/일상 표현만 사용하세요.'
+      '- [욕설·비속어 금지] 욕설·비속어·공격적 표현 없이 담백한 일상 표현만 사용하세요.'
     );
   } else if (settings.profanityLevel === 'mild') {
     rules.push(
-      '- [욕설·비속어 절제] 심한 욕설이나 시비조 폭언(지랄, 꺼져, 미친새끼, 개맞을래, ㅅㅂ, ㅂㅅ 등)은 쓰지 마세요. 95% 이상의 답장은 욕설 없이 자연스러운 반말·가벼운 딴죽·일상어로 작성하고, 아주 가끔만 가벼운 감탄(ㅈㄴ, 개-, 임마 등) 정도만 섞으세요.'
+      '- [욕설 절제] 심한 욕설(지랄, 꺼져, 미친, ㅅㅂ, ㅂㅅ 등)은 금지. 대부분 자연스러운 일상어로 쓰고 필요할 때만 아주 가벼운 구어체 감탄을 섞으세요.'
     );
   } else {
     rules.push(
-      '- [비속어 비율 제한] 거친 비속어는 전체 대화 중 5% 이하로만 아주 드물게 쓰고, 매 턴 욕설로 응수하지 마세요.'
+      '- [비속어 비율 제한] 거친 비속어는 극히 드물게만 쓰고 매 턴 욕설로 응수하지 마세요.'
     );
   }
 
   if (settings.emoticonCap === 'low') {
     rules.push(
-      '- [기호·초성체 절제] "ㄱ-" 같은 자음 이모티콘은 매번 붙이지 마세요(10번 중 1번 이하, 직전 답장에 썼다면 절대 연속 사용 금지). "ㅋㅋ"만 단독으로 도배하지 말고 실제 말의 내용을 답하세요.'
+      '- [기호 절제] "ㄱ-" 같은 자음 이모티콘은 매번 붙이지 말고 직전 답장에 썼다면 절대 연속 금지. "ㅋㅋ"만 단독 도배 금지.'
     );
   } else if (settings.emoticonCap === 'normal') {
-    rules.push(
-      '- [기호 균형] "ㄱ-", "ㅋㅋ", ";;" 등을 연속 두 턴 이상 똑같이 반복하지 마세요.'
-    );
+    rules.push('- [기호 균형] "ㄱ-", "ㅋㅋ", ";;" 등을 연속 두 턴 이상 똑같이 반복하지 마세요.');
   }
 
   if (settings.splitLevel === 'single') {
-    rules.push(
-      '- [줄바꿈 최소화] 한 번에 하나의 자연스러운 메시지로만 답장하세요. 여러 줄로 쪼개지 마세요.'
-    );
+    rules.push('- [단일 말풍선] 줄바꿈 없이 한 번에 하나의 자연스러운 카톡으로만 답하세요.');
   } else if (settings.splitLevel === 'moderate') {
     rules.push(
-      '- [적당한 말풍선 호흡] 한 단어를 글자 단위로 쪼개지 마세요(예: "진/짜", "왜/또/뭐" 금지). 보통 1줄이나 자연스럽게 끊기는 2줄 이내로만 작성하세요.'
+      '- [자연스러운 말풍선 호흡] 보통 1~2줄 이내로 작성하고, 한 단어를 억지로 글자 단위로 쪼개지 마세요.'
     );
   } else {
     rules.push(
-      '- [말풍선 호흡] 최대 2~3줄 이내로 자연스럽게 나누되, 한 단어를 억지로 글자마다 쪼개지 마세요.'
+      '- [말풍선 호흡] 1~3줄 이내로 호흡에 맞게 나누되, 한 단어를 억지로 글자마다 쪼개지 마세요.'
+    );
+  }
+
+  if (dna) {
+    const maxRecommended = Math.max(18, Math.round(dna.p75Chars * 2));
+    rules.push(
+      `- [AI 말투 금지] "그렇구나!", "좋은 생각이다", "재밌어 보여!", "무슨 일 있어?", "언제든지 말해" 같은 AI 챗봇식 공감/설명조 금지. 보통 ${dna.medianChars}~${dna.p75Chars}자 안팎(최대 ${maxRecommended}자 내외)으로 실제 사람처럼 짧고 툭 던지듯 답하세요.`
+    );
+  } else {
+    rules.push(
+      '- [AI 말투 금지] "그렇구나!", "좋은 생각이야", "언제든지 말해" 같은 챗봇식 설명조·과잉 공감을 피하고 실제 카톡처럼 담백하게 답하세요.'
     );
   }
 
   if (settings.antiRepetition && recentOutgoingTurns.length > 0) {
     const bannedTokens = extractRepeatedBanTokens(recentOutgoingTurns);
-    const lastUsedEmoticon = recentOutgoingTurns
-      .slice(-2)
-      .some((t) => t.includes('ㄱ-'));
+    const lastUsedEmoticon = recentOutgoingTurns.slice(-2).some((t) => t.includes('ㄱ-'));
     rules.push(
-      `- [반복 금지 — 최우선] 최근 내가 이미 보낸 답장들과 같은 패턴·어미·감탄사를 재탕하지 마세요.\n` +
-        `  · 최근 내 답장: ${recentOutgoingTurns
-          .slice(-4)
-          .map((t) => `"${t.replace(/\n+/g, ' / ')}"`)
-          .join(', ')}\n` +
-        (bannedTokens.length > 0
-          ? `  · 이번 답장에서 피해야 할 직전 표현: ${bannedTokens.join(', ')}\n`
-          : '') +
-        (lastUsedEmoticon
-          ? '  · 직전 대화에서 "ㄱ-"을 이미 사용했으므로 이번 답장에는 "ㄱ-"을 절대 쓰지 마세요.'
-          : '')
+      `- [직전 표현 반복 금지] 최근 내 답장(${recentOutgoingTurns
+        .slice(-3)
+        .map((t) => `"${t.replace(/\n+/g, ' / ')}"`)
+        .join(', ')})과 같은 반응·어미·문장 구조를 반복하지 마세요.` +
+        (bannedTokens.length > 0 ? ` 피할 표현: ${bannedTokens.join(', ')}.` : '') +
+        (lastUsedEmoticon ? ' 직전 답장에 "ㄱ-"이 있으므로 이번에는 절대 쓰지 마세요.' : '')
     );
   }
 
-  return `[말투 밸런스 및 품질 가드레일]\n${rules.join('\n')}`;
+  return `[품질 및 자연스러움 규칙]\n${rules.join('\n')}`;
 }
 
 function detectReplyIssue(params: {
   replyBubbles: string[];
   recentOutgoingTurns: string[];
   settings: ToneSettings;
+  dna: StyleDna | null;
+  forceBanmalCheck: boolean;
 }): string | null {
   const joined = params.replyBubbles.join(' ').trim();
   if (!joined) return '빈 응답';
 
   // 1. Profanity enforcement
   if (params.settings.profanityLevel === 'none') {
-    const hit = STRONG_PROFANITY_PATTERNS.find((re) => re.test(joined));
-    if (hit) {
-      return '비속어가 포함되었습니다. 욕설이나 비속어 없이 담백한 반말로 다시 작성하세요.';
+    if (STRONG_PROFANITY_PATTERNS.some((re) => re.test(joined))) {
+      return '비속어가 포함되었습니다. 욕설 없이 담백한 일상 말투로 다시 작성하세요.';
     }
   } else if (params.settings.profanityLevel === 'mild') {
-    const hit = HARSH_PROFANITY_FOR_MILD.find((re) => re.test(joined));
-    if (hit) {
-      return '과한 욕설/폭언(지랄, 꺼져, 미친, 개맞을래 등)이 포함되었습니다. 거친 욕설을 빼고 자연스러운 일상 반말로 다시 작성하세요.';
+    if (HARSH_PROFANITY_FOR_MILD.some((re) => re.test(joined))) {
+      return '과한 욕설/폭언이 포함되었습니다. 거친 욕설을 빼고 자연스러운 일상 말투로 다시 작성하세요.';
     }
   }
 
-  // 2. Anti-repetition enforcement
+  // 2. AI-slop / chatbot-ism check
+  if (AI_SLOP_PATTERNS.some((re) => re.test(joined))) {
+    return 'AI 챗봇처럼 부자연스러운 상투구("그렇구나", "좋은 생각" 등)가 들어갔습니다. 실제 사람이 카톡하듯 짧고 자연스럽게 고치세요.';
+  }
+
+  // 3. Register mismatch check (polite leak into predominantly banmal tone)
+  if (params.forceBanmalCheck && POLITE_ENDING_REGEX.test(joined)) {
+    return '반말 말투 프로필인데 존댓말(-요/-습니다)이 섞였습니다. 사용자 본인의 실제 반말 어미로 다시 작성하세요.';
+  }
+
+  // 4. Exclamation / length mismatch against Style DNA
+  if (params.dna) {
+    if (params.dna.exclaimRatePct <= 3 && (joined.match(/!/g) ?? []).length >= 2) {
+      return '평소 느낌표(!)를 거의 쓰지 않는 말투입니다. 느낌표를 빼고 담백하게 다시 작성하세요.';
+    }
+    const maxLenAllowed = Math.max(48, Math.round(params.dna.p75Chars * 3.2));
+    if (joined.length > maxLenAllowed && params.dna.p75Chars <= 24) {
+      return `사용자 평소 카톡(${params.dna.medianChars}~${params.dna.p75Chars}자)에 비해 답장이 너무 길고 설명조입니다. 절반 이하로 압축해 실제 카톡처럼 답하세요.`;
+    }
+  }
+
+  // 5. Anti-repetition enforcement
   if (params.settings.antiRepetition && params.recentOutgoingTurns.length > 0) {
     const recent4 = params.recentOutgoingTurns.slice(-4);
     const candNorm = normalizeForSimilarity(joined);
@@ -427,49 +986,6 @@ function detectReplyIssue(params: {
   return null;
 }
 
-function buildToneSection(
-  toneProfile?: Pick<ToneProfile, 'name' | 'styleSummary' | 'sampleMessages' | 'conversationPairs' | 'settings'> | null,
-  incomingText = '',
-  recentOutgoingTurns: string[] = []
-): string {
-  if (!toneProfile) return '';
-  const parts: string[] = [];
-
-  if (toneProfile.styleSummary.trim()) {
-    parts.push(`[학습된 내 실제 말투 스타일: "${toneProfile.name}"]\n${toneProfile.styleSummary.trim()}`);
-  }
-
-  const pairs = toneProfile.conversationPairs ?? [];
-  if (pairs.length > 0) {
-    const selectedPairs = selectRelevantPairs(pairs, incomingText, recentOutgoingTurns, 8);
-    if (selectedPairs.length > 0) {
-      parts.push(
-        `[실제 대화 맥락별 내 답장 예시 (${selectedPairs.length}쌍) — 아래 예시들의 말투·호흡·반응 수위를 참고하되, 문구를 그대로 복붙하지 말고 현재 대화에 맞게 자연스럽게 변주하세요]\n` +
-          selectedPairs
-            .map(
-              (p, i) =>
-                `${i + 1}. 상대: "${p.incoming.replace(/\n+/g, ' ')}" → 나: "${p.reply.replace(/\n+/g, ' / ')}"`
-            )
-            .join('\n')
-      );
-    }
-  }
-
-  const recentNorms = new Set(recentOutgoingTurns.map(normalizeForSimilarity));
-  const examples = (toneProfile.sampleMessages ?? [])
-    .map((s) => s.trim())
-    .filter((s) => s && !recentNorms.has(normalizeForSimilarity(s)))
-    .slice(0, 15);
-  if (examples.length > 0) {
-    parts.push(
-      `[내가 실제로 보낸 카톡 문장 샘플 (${examples.length}개) — 어미와 표기 습관만 참고하고 같은 문장을 반복하지 마세요]\n` +
-        examples.map((line, i) => `${i + 1}. ${line}`).join('\n')
-    );
-  }
-
-  return parts.join('\n\n');
-}
-
 const MEMORY_CATEGORY_LABELS: Record<MemoryCategory, string> = {
   identity: '기본 정보·배경',
   hobby_game: '게임·취미',
@@ -479,126 +995,35 @@ const MEMORY_CATEGORY_LABELS: Record<MemoryCategory, string> = {
   life_event: '최근 근황',
 };
 
-function selectRelevantMemories(
-  memories: PersonaMemory[],
-  roomId: string | undefined,
-  incomingText: string,
-  contextMessages: ChatMessage[],
-  incomingSender = '',
-  roomLabel = '',
-  maxItems = 12
-): PersonaMemory[] {
-  const roomScoped = roomId ? memories.filter((m) => m.scope === roomId) : [];
-  const globalScoped = memories.filter((m) => m.scope === 'global');
-  if (roomScoped.length === 0 && globalScoped.length === 0) return [];
-
-  const recentText = contextMessages
-    .slice(-4)
-    .map((m) => `${m.senderName} ${m.content}`)
-    .join(' ');
-  const haystack = `${roomLabel} ${incomingSender} ${incomingText} ${recentText}`.toLowerCase();
-
-  const computeMatchScore = (m: PersonaMemory) => {
-    let keywordHits = 0;
-    for (const kw of m.keywords) {
-      const clean = kw.trim().toLowerCase();
-      if (clean && haystack.includes(clean)) {
-        keywordHits++;
-      }
-    }
-    const sim = jaccardSimilarity(haystack, `${m.title} ${m.fact}`);
-    return { keywordHits, sim, relevance: keywordHits * 5 + sim * 8 };
-  };
-
-  // Room-scoped memories belong strictly to this conversation room
-  const pickedRoom = roomScoped
-    .map((m) => ({
-      memory: m,
-      score: 10 + computeMatchScore(m).relevance,
-    }))
-    .sort((a, b) => b.score - a.score)
-    .slice(0, Math.min(8, maxItems))
-    .map((s) => s.memory);
-
-  const remainingSlots = Math.max(0, maxItems - pickedRoom.length);
-  if (remainingSlots === 0 || globalScoped.length === 0) {
-    return pickedRoom;
-  }
-
-  // Global memories: only inject non-identity memories (especially relationship / life_event)
-  // when there is real contextual relevance to avoid leaking other rooms' facts.
-  const pickedGlobal: Array<{ memory: PersonaMemory; score: number }> = [];
-  let baselineIdentityCount = 0;
-
-  const globalScored = globalScoped
-    .map((m) => {
-      const match = computeMatchScore(m);
-      return { memory: m, match };
-    })
-    .sort((a, b) => b.match.relevance - a.match.relevance);
-
-  for (const entry of globalScored) {
-    if (pickedGlobal.length >= remainingSlots) break;
-    const { memory, match } = entry;
-    const hasContextRelevance = match.keywordHits > 0 || match.sim >= 0.08;
-
-    if (memory.category === 'identity') {
-      if (hasContextRelevance || baselineIdentityCount < 4) {
-        if (!hasContextRelevance) baselineIdentityCount++;
-        pickedGlobal.push({ memory, score: match.relevance + (hasContextRelevance ? 2 : 0.5) });
-      }
-    } else if (hasContextRelevance) {
-      pickedGlobal.push({ memory, score: match.relevance });
-    }
-  }
-
-  return [...pickedRoom, ...pickedGlobal.map((g) => g.memory)];
+function buildStrictMemoryBlock(memories: PersonaMemory[]): string {
+  if (memories.length === 0) return '';
+  return (
+    `[현재 대화 주제와 연관된 참고 기억 (${memories.length}건)]\n` +
+    memories
+      .map(
+        (m) =>
+          `- (id: ${m.id}, ${MEMORY_CATEGORY_LABELS[m.category] ?? '기억'}) ${m.title}: ${m.fact}`
+      )
+      .join('\n') +
+    `\n(주의: 위 기억은 현재 대화 주제와 직접 맞닿아 있을 때만 자연스럽게 참고하고, 상대의 현재 질문이나 말 흐름에 굳이 쓸 필요가 없으면 usedMemoryIds를 빈 배열로 두고 언급하지 마세요.)`
+  );
 }
 
-function buildMemorySection(
-  memories: PersonaMemory[] | undefined,
-  roomId: string | undefined,
-  incomingText: string,
-  contextMessages: ChatMessage[],
-  incomingSender = '',
-  roomLabel = ''
-): string {
-  if (!memories || memories.length === 0) return '';
-  const picked = selectRelevantMemories(
-    memories,
-    roomId,
-    incomingText,
-    contextMessages,
-    incomingSender,
-    roomLabel,
-    12
+function isFormalHonorificRoomPrompt(personaPrompt: string, relationshipPreset: string): boolean {
+  if (relationshipPreset === 'colleague') return true;
+  return /(?:팀장|상사|직장|거래처|고객|교수|선배|존댓말|해요체|합쇼체|정중|비즈니스)/.test(
+    personaPrompt
   );
-  if (picked.length === 0) return '';
+}
 
-  const roomMemories = picked.filter((m) => roomId && m.scope === roomId);
-  const globalMemories = picked.filter((m) => m.scope === 'global');
-
-  const blocks: string[] = [];
-  if (roomMemories.length > 0) {
-    blocks.push(
-      `[이 대화방 전용 장기 기억 (${roomMemories.length}건)]\n` +
-        roomMemories
-          .map((m) => `- [${MEMORY_CATEGORY_LABELS[m.category] ?? '기억'}] ${m.title}: ${m.fact}`)
-          .join('\n')
-    );
-  }
-  if (globalMemories.length > 0) {
-    blocks.push(
-      `[내 기본 프로필·관심사 (${globalMemories.length}건)]\n` +
-        globalMemories
-          .map((m) => `- [${MEMORY_CATEGORY_LABELS[m.category] ?? '기억'}] ${m.title}: ${m.fact}`)
-          .join('\n')
-    );
-  }
-
+function isGenericDefaultRoomPrompt(personaPrompt: string): boolean {
+  const clean = personaPrompt.trim();
   return (
-    `${blocks.join('\n\n')}\n` +
-    `(위 정보는 참고용 사실입니다. 현재 대화 맥락과 직접 관련된 항목만 자연스럽게 반영하고, 다른 대화방·다른 사람과 관련된 사실을 현재 방에 섞거나 무관한 기억을 억지로 꺼내지 마세요.)`
+    clean.includes('친절하고 자연스러운 한국어 해요체로 답장해 주세요') ||
+    clean.includes('오랜 대학 동기처럼 편한 반말로 답장해') ||
+    clean.includes('오랜 친구처럼 자연스러운 반말(') ||
+    clean.includes('단톡방 맥락에 맞게 간결하고 공손하게') ||
+    clean.includes('상대방의 메시지에 자연스럽고 친절한 한국어로 답장해')
   );
 }
 
@@ -629,15 +1054,17 @@ export function parseReplyBubbles(
 
   if (rawLines.length === 0) return [cleaned];
 
-  // Merge broken single-syllable fragments (e.g., "진" / "짜" -> "진짜")
   const merged: string[] = [];
   for (let i = 0; i < rawLines.length; i++) {
     const line = rawLines[i];
-    const isBrokenSingleChar =
-      line.length === 1 && !STANDALONE_SHORT_TOKENS.has(line);
+    const isBrokenSingleChar = line.length === 1 && !STANDALONE_SHORT_TOKENS.has(line);
 
     if (isBrokenSingleChar) {
-      if (i + 1 < rawLines.length && rawLines[i + 1].length <= 2 && !STANDALONE_SHORT_TOKENS.has(rawLines[i + 1])) {
+      if (
+        i + 1 < rawLines.length &&
+        rawLines[i + 1].length <= 2 &&
+        !STANDALONE_SHORT_TOKENS.has(rawLines[i + 1])
+      ) {
         rawLines[i + 1] = `${line}${rawLines[i + 1]}`;
         continue;
       }
@@ -654,7 +1081,6 @@ export function parseReplyBubbles(
     return merged;
   }
 
-  // Allow 3 bubbles in moderate mode ONLY if the first bubble is a standalone reaction (e.g. "?", "ㅋㅋ", "헐")
   if (
     splitLevel === 'moderate' &&
     merged.length === 3 &&
@@ -663,10 +1089,627 @@ export function parseReplyBubbles(
     return merged;
   }
 
-  // Merge excess lines cleanly into the allowed bubble count
   const head = merged.slice(0, maxBubbles - 1);
   const tail = merged.slice(maxBubbles - 1).join(' ');
   return [...head, tail];
+}
+
+const STAGE1_CONTENT_PLANNER_SCHEMA = {
+  type: 'object',
+  properties: {
+    situationAnalysis: {
+      type: 'string',
+      description: '상대방 메시지의 진짜 의도, 감정, 직전 대화와의 흐름 1문장 요약',
+    },
+    replyIntent: {
+      type: 'string',
+      description: '취할 대화 전략 (예: 공감 맞장구, 장난식 딴죽, 짧은 단답, 정중한 일정 확인)',
+    },
+    coreMeaning: {
+      type: 'string',
+      description:
+        '말투·이모티콘을 배제하고 순수하게 전달해야 할 핵심 뜻 1문장 (예: "나도 그거 시간 가는 줄 모르고 봤다고 공감하기", "토요일 저녁은 선약 있어서 어렵고 일요일은 된다고 답하기")',
+    },
+    targetToneAngle: {
+      type: 'string',
+      description: '지금 상황에 어울리는 감정 온도 (예: 무심한 동의, 유쾌한 딴죽, 담백한 거절, 정중한 확인)',
+    },
+    mustMentionFacts: {
+      type: 'array',
+      items: { type: 'string' },
+      description: '꼭 들어가야 할 팩트나 약속/상태 정보 (없으면 빈 배열 [])',
+    },
+    memoryDecision: {
+      type: 'string',
+      description: '참고 기억 중 지금 대화에 꼭 필요한 항목 여부와 이유',
+    },
+    usedMemoryIds: {
+      type: 'array',
+      items: { type: 'string' },
+      description: '실제 내용 계획에 반영한 기억 ID 목록 (무관하면 빈 배열 [])',
+    },
+  },
+  required: [
+    'situationAnalysis',
+    'replyIntent',
+    'coreMeaning',
+    'targetToneAngle',
+    'mustMentionFacts',
+    'memoryDecision',
+    'usedMemoryIds',
+  ],
+};
+
+const STAGE2_STYLE_CANDIDATES_SCHEMA = {
+  type: 'object',
+  properties: {
+    candidates: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          angle: {
+            type: 'string',
+            description: '후보 결 설명 (예: 초단문 리액션, 평소 리듬형, 티키타카 질문형, 무심담백형)',
+          },
+          bubbles: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '이 후보의 카카오톡 말풍선 문자열 배열',
+          },
+        },
+        required: ['angle', 'bubbles'],
+      },
+      description: '서로 다른 어미와 호흡으로 번역한 내 말투 후보 4개',
+    },
+  },
+  required: ['candidates'],
+};
+
+interface Stage1PlanResult {
+  situationAnalysis: string;
+  replyIntent: string;
+  coreMeaning: string;
+  targetToneAngle: string;
+  mustMentionFacts: string[];
+  memoryDecision: string;
+  usedMemoryIds: string[];
+}
+
+function parseStage1Plan(rawText: string, fallbackIncoming: string): Stage1PlanResult {
+  try {
+    const parsed = JSON.parse(rawText) as Partial<Stage1PlanResult>;
+    return {
+      situationAnalysis: (parsed.situationAnalysis ?? '').trim() || '상대 메시지에 자연스럽게 응대하는 상황',
+      replyIntent: (parsed.replyIntent ?? '').trim() || '자연스러운 반응',
+      coreMeaning: (parsed.coreMeaning ?? '').trim() || `"${fallbackIncoming.slice(0, 80)}"에 자연스럽게 호응하기`,
+      targetToneAngle: (parsed.targetToneAngle ?? '').trim() || '평소 말투',
+      mustMentionFacts: Array.isArray(parsed.mustMentionFacts)
+        ? parsed.mustMentionFacts.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+        : [],
+      memoryDecision: (parsed.memoryDecision ?? '').trim(),
+      usedMemoryIds: Array.isArray(parsed.usedMemoryIds)
+        ? parsed.usedMemoryIds.filter((x): x is string => typeof x === 'string')
+        : [],
+    };
+  } catch {
+    return {
+      situationAnalysis: '상대 메시지에 자연스럽게 응대하는 상황',
+      replyIntent: '자연스러운 반응',
+      coreMeaning: `"${fallbackIncoming.slice(0, 80)}"에 자연스럽게 호응하기`,
+      targetToneAngle: '평소 말투',
+      mustMentionFacts: [],
+      memoryDecision: '',
+      usedMemoryIds: [],
+    };
+  }
+}
+
+function parseStyleCandidates(rawText: string): Array<{ angle: string; bubbles: string[] }> {
+  try {
+    const parsed = JSON.parse(rawText) as {
+      candidates?: Array<{ angle?: string; bubbles?: string[] }>;
+      finalBubbles?: string[];
+    };
+    if (Array.isArray(parsed.candidates) && parsed.candidates.length > 0) {
+      return parsed.candidates
+        .map((c, idx) => ({
+          angle: (c.angle ?? `후보 ${idx + 1}`).trim(),
+          bubbles: Array.isArray(c.bubbles)
+            ? c.bubbles.map((b) => (typeof b === 'string' ? b.trim() : '')).filter(Boolean)
+            : [],
+        }))
+        .filter((c) => c.bubbles.length > 0);
+    }
+    if (Array.isArray(parsed.finalBubbles) && parsed.finalBubbles.length > 0) {
+      const clean = parsed.finalBubbles.map((b) => String(b).trim()).filter(Boolean);
+      return clean.length > 0 ? [{ angle: '기본', bubbles: clean }] : [];
+    }
+    return [];
+  } catch {
+    const clean = rawText
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return clean.length > 0 ? [{ angle: '기본', bubbles: clean }] : [];
+  }
+}
+
+const ENDING_MATCH_RULES: Record<string, RegExp> = {
+  '~임/~함/~음': /[임함음됨봄감줌](?:[ㅋㅎ?!.]*)$/,
+  '~냐/~니': /[냐니](?:[ㅋㅎ?!.]*)$/,
+  '~듯': /듯(?:[ㅋㅎ?!.]*)$/,
+  '~거든': /거든(?:[ㅋㅎ?!.]*)$/,
+  '~는데/~ㄴ데': /(?:는데|ㄴ데|은데)(?:[ㅋㅎ?!.]*)$/,
+  '~지/~쥬': /[지쥬](?:[ㅋㅎ?!.]*)$/,
+  '~잖아': /잖아(?:[ㅋㅎ?!.]*)$/,
+  '~가/~나': /(?:인가|건가|뭔가|나)(?:[ㅋㅎ?!.]*)$/,
+  '~어/~아': /[어아여](?:[ㅋㅎ?!.]*)$/,
+  '~요/~죠': /[요죠](?:[ㅋㅎ?!.]*)$/,
+};
+
+async function rerankStyleCandidates(params: {
+  ai: GoogleGenAI;
+  candidates: Array<{ angle: string; bubbles: string[] }>;
+  styleCentroid: number[] | null;
+  dna: StyleDna | null;
+  settings: ToneSettings;
+  recentOutgoingTurns: string[];
+  antiExamples: ToneConversationPair[];
+  forceBanmalCheck: boolean;
+  isFormalRoom: boolean;
+  splitEnabled: boolean;
+}): Promise<{
+  bestBubbles: string[];
+  bestScore: number;
+  candidateCount: number;
+  hardIssue: string | null;
+}> {
+  const normalized = params.candidates
+    .map((c) => {
+      const bubbles = parseReplyBubbles(
+        c.bubbles.join('\n'),
+        params.splitEnabled,
+        params.settings.splitLevel
+      );
+      return {
+        angle: c.angle,
+        bubbles,
+        joined: bubbles.join(' ').trim(),
+        bubbleSingle: bubbles.join(' / ').trim(),
+      };
+    })
+    .filter((c) => c.bubbles.length > 0 && c.joined.length > 0);
+
+  if (normalized.length === 0) {
+    return { bestBubbles: [], bestScore: 0, candidateCount: 0, hardIssue: '빈 응답' };
+  }
+
+  const rejectedStrings = params.antiExamples
+    .map((p) => p.rejectedReply?.trim() ?? '')
+    .filter(Boolean);
+  const textsToEmbed = Array.from(
+    new Set([...normalized.map((c) => c.joined), ...rejectedStrings])
+  );
+  const candEmbeddings =
+    params.styleCentroid || rejectedStrings.length > 0
+      ? await getOrComputeEmbeddings(params.ai, textsToEmbed, 16, 2000)
+      : new Map<string, number[]>();
+
+  const scored = normalized.map((cand) => {
+    let score = 52;
+    const candVec = candEmbeddings.get(cand.joined);
+
+    // 1. Semantic Style Centroid closeness (0 .. +32)
+    if (params.styleCentroid && candVec) {
+      const cos = cosineSimilarity(candVec, params.styleCentroid);
+      const scaled = Math.max(0, Math.min(1, (cos - 0.34) / 0.46));
+      score += Math.round(scaled * 32);
+    }
+
+    // 2. Register check
+    const hasPolite = POLITE_ENDING_REGEX.test(cand.joined);
+    if (params.forceBanmalCheck) {
+      score += hasPolite ? -48 : 14;
+    } else if (params.isFormalRoom) {
+      const politeOrSafe =
+        hasPolite || /(?:감사|죄송|확인|알겠|네|넵|예|안녕|수고)/.test(cand.joined);
+      score += politeOrSafe ? 14 : -30;
+    }
+
+    // 3. Style DNA length, multi-bubble, punctuation, and ending habits
+    if (params.dna) {
+      const avgBubbleLen =
+        cand.bubbles.reduce((acc, b) => acc + b.length, 0) / cand.bubbles.length;
+      const targetMin = Math.max(2, Math.round(params.dna.medianChars * 0.45));
+      const targetMax = Math.max(18, Math.round(params.dna.p75Chars * 1.85));
+
+      if (avgBubbleLen >= targetMin && avgBubbleLen <= targetMax) {
+        score += 12;
+      } else if (cand.joined.length > Math.max(46, params.dna.p75Chars * 3.1)) {
+        score -= 28;
+      }
+
+      if (params.dna.multiBubbleRatePct >= 25 && cand.bubbles.length === 2) {
+        score += 5;
+      }
+      if (params.dna.exclaimRatePct <= 4) {
+        score += cand.joined.includes('!') ? -18 : 4;
+      }
+      if (params.dna.periodEndRatePct <= 4 && /\.$/.test(cand.joined)) {
+        score -= 14;
+      }
+      if (
+        params.dna.noSpaceRatePct >= 40 &&
+        cand.joined.length >= 6 &&
+        !cand.joined.includes(' ')
+      ) {
+        score += 4;
+      }
+
+      const lastBubble = cand.bubbles[cand.bubbles.length - 1] ?? cand.joined;
+      const matchesTopEnding = params.dna.topEndings.some((label) => {
+        const re = ENDING_MATCH_RULES[label];
+        return re ? re.test(lastBubble) : false;
+      });
+      if (matchesTopEnding) {
+        score += 8;
+      }
+    }
+
+    // 4. DPO Negative Preference Penalty (avoid past rejected AI patterns)
+    for (const rej of rejectedStrings) {
+      const lexClose = jaccardSimilarity(cand.joined, rej) >= 0.45;
+      const rejVec = candEmbeddings.get(rej);
+      const semClose =
+        candVec && rejVec ? cosineSimilarity(candVec, rejVec) >= 0.80 : false;
+      if (lexClose || semClose) {
+        score -= 32;
+        break;
+      }
+    }
+
+    // 5. Hard quality / anti-slop / anti-repetition gate
+    const issue = detectReplyIssue({
+      replyBubbles: cand.bubbles,
+      recentOutgoingTurns: params.recentOutgoingTurns,
+      settings: params.settings,
+      dna: params.dna,
+      forceBanmalCheck: params.forceBanmalCheck,
+    });
+    if (issue) {
+      score -= 38;
+    }
+
+    const clamped = Math.max(0, Math.min(100, Math.round(score)));
+    return { cand, score: clamped, issue };
+  });
+
+  scored.sort((a, b) => b.score - a.score);
+  const winner = scored[0];
+  return {
+    bestBubbles: winner.cand.bubbles,
+    bestScore: winner.score,
+    candidateCount: scored.length,
+    hardIssue: winner.issue,
+  };
+}
+
+async function runTwoStageStyleReplyPipeline(params: {
+  ai: GoogleGenAI;
+  roomDisplayName: string;
+  roomType: 'direct' | 'group';
+  roomId?: string;
+  personaPrompt: string;
+  relationshipPreset: string;
+  contextWindowLimit: number;
+  splitReplyEnabled: boolean;
+  contextMessages: ChatMessage[];
+  incomingSender: string;
+  incomingText: string;
+  globalGuardrails?: string;
+  myStatusNote?: string;
+  situationHint?: string;
+  toneName?: string;
+  styleSummary?: string;
+  sampleMessages: string[];
+  conversationPairs: ToneConversationPair[];
+  settings: ToneSettings;
+  memories?: PersonaMemory[];
+  extraInstruction?: string;
+}): Promise<{
+  replyText: string;
+  replyBubbles: string[];
+  modelUsed: string;
+  insights: ReplyInsights;
+}> {
+  const recentOutgoingTurns = extractRecentOutgoingTurns(params.contextMessages, 6);
+  const dna = computeStyleDna(params.sampleMessages, params.conversationPairs);
+  const recentContextLines = params.contextMessages
+    .slice(-3)
+    .map((m) => `${m.direction === 'outgoing' ? '나' : m.senderName}: ${m.content}`);
+
+  // Run embedding retrievals & style centroid in parallel so OCI 2-core latency stays minimal
+  const [pairSelection, memorySelection, styleCentroid] = await Promise.all([
+    params.conversationPairs.length > 0
+      ? selectRelevantPairsSemantic({
+          ai: params.ai,
+          pairs: params.conversationPairs,
+          incomingText: params.incomingText,
+          recentContextLines,
+          recentOutgoingTurns,
+          maxPairs: 12,
+        })
+      : Promise.resolve({
+          selected: [] as ToneConversationPair[],
+          antiExamples: [] as ToneConversationPair[],
+          method: 'lexical' as const,
+        }),
+    selectRelevantMemoriesStrict({
+      ai: params.ai,
+      memories: params.memories,
+      roomId: params.roomId,
+      incomingText: params.incomingText,
+      contextMessages: params.contextMessages,
+      incomingSender: params.incomingSender,
+      roomLabel: params.roomDisplayName,
+    }),
+    computeUserStyleCentroid({
+      ai: params.ai,
+      sampleMessages: params.sampleMessages,
+      pairs: params.conversationPairs,
+    }),
+  ]);
+
+  const hasTrainedTone =
+    params.sampleMessages.length >= 2 ||
+    params.conversationPairs.length >= 2 ||
+    Boolean(params.styleSummary?.trim());
+  const isFormalRoom = isFormalHonorificRoomPrompt(
+    params.personaPrompt,
+    params.relationshipPreset
+  );
+  const forceBanmalCheck =
+    hasTrainedTone && Boolean(dna?.isPredominantlyBanmal) && !isFormalRoom;
+
+  const memoryBlock = buildStrictMemoryBlock(memorySelection.memories);
+  const contextSlice = params.contextMessages.slice(
+    -Math.min(18, Math.max(1, params.contextWindowLimit))
+  );
+  const historyLines = contextSlice.map((m) => {
+    const speaker = m.direction === 'outgoing' ? '나' : m.senderName;
+    return `[${speaker}]: ${m.content}`;
+  });
+
+  // =========================================================================
+  // STAGE 1: Content & Situational Planner (Decoupled from style imitation)
+  // =========================================================================
+  const plannerSys = [
+    '당신은 대화 맥락 분석가입니다. 답장의 말투를 꾸미지 말고, 오직 상대방 메시지의 의도와 지금 상황에서 전달해야 할 핵심 뜻(coreMeaning)만 정확하게 결정하세요.',
+    params.roomType === 'group'
+      ? `채팅방 유형: 여러 명이 있는 카카오톡 단톡방("${params.roomDisplayName}")`
+      : `채팅방 유형: "${params.roomDisplayName}"님과의 1:1 대화`,
+    isFormalRoom
+      ? `[관계] 정중한 예의가 필요한 상대입니다 (${params.personaPrompt}).`
+      : hasTrainedTone
+        ? '[관계] 일반/지인 대화입니다.'
+        : `[관계 지침] ${params.personaPrompt}`,
+    memoryBlock,
+    params.myStatusNote?.trim()
+      ? `[내 현재 상태 메모] ${params.myStatusNote.trim()} (상대가 지금 뭐 하냐거나 일정·연락 가능 여부를 물었을 때만 반영)`
+      : '',
+    params.situationHint?.trim() ? `[상황 힌트] ${params.situationHint.trim()}` : '',
+    params.globalGuardrails?.trim() ? `[안전 경계] ${params.globalGuardrails.trim()}` : '',
+    params.extraInstruction?.trim()
+      ? `[사용자 추가 요청] ${params.extraInstruction.trim()}`
+      : '',
+    '규칙: 관련 없는 장기 기억이나 상태 메모는 억지로 끼워 넣지 말고 usedMemoryIds를 []로 두세요. coreMeaning은 순수 의미 1문장으로만 적으세요.',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  const plannerInput = [
+    historyLines.length > 0
+      ? `[최근 대화 흐름 (${historyLines.length}건)]\n${historyLines.join('\n')}`
+      : '[최근 대화 없음]',
+    `[방금 도착한 메시지]\n[${params.incomingSender}]: ${params.incomingText}`,
+  ].join('\n\n');
+
+  const stage1Raw = await runInteractionWithFallback(params.ai, {
+    input: plannerInput,
+    systemInstruction: plannerSys,
+    schema: STAGE1_CONTENT_PLANNER_SCHEMA,
+    preferFastModel: true,
+    primaryTimeoutMs: 7000,
+    fallbackTimeoutMs: 7000,
+  });
+
+  const plan = parseStage1Plan(stage1Raw.text, params.incomingText);
+
+  // =========================================================================
+  // STAGE 2: Pure Style Translator & 4-Candidate Generator (Zero memory/AI noise)
+  // =========================================================================
+  const recentNorms = new Set(recentOutgoingTurns.map(normalizeForSimilarity));
+  const rawSamples = params.sampleMessages
+    .map((s) => s.trim())
+    .filter((s) => s && !recentNorms.has(normalizeForSimilarity(s)))
+    .slice(0, 14);
+
+  const effectiveSplit = params.splitReplyEnabled && params.settings.splitLevel !== 'single';
+  const maxBubbles = effectiveSplit ? (params.settings.splitLevel === 'frequent' ? 3 : 2) : 1;
+  const splitRule = effectiveSplit
+    ? `각 후보의 bubbles 배열은 호흡이 자연스러울 때 1~${maxBubbles}개 문자열로 나누세요. 한 단어를 글자 단위로 쪼개지 마세요.`
+    : '각 후보의 bubbles 배열에는 반드시 1개 문자열만 넣으세요.';
+
+  const antiExamplesBlock =
+    pairSelection.antiExamples.length > 0
+      ? `[DPO 교정 반례 (${pairSelection.antiExamples.length}건) — 과거에 AI가 어색하게 썼다가 사용자가 직접 고친 기록입니다. 왼쪽(피할 AI투)을 절대 따라하지 말고 오른쪽(실제 내 말투)처럼 쓰세요]\n` +
+        pairSelection.antiExamples
+          .map(
+            (p, idx) =>
+              `반례 ${idx + 1}) 상대: "${p.incoming.replace(/\n+/g, ' ')}"\n` +
+              `  ❌ 피할 AI 말투: "${(p.rejectedReply ?? '').replace(/\n+/g, ' / ')}"\n` +
+              `  ✅ 실제 내 말투: "${p.reply.replace(/\n+/g, ' / ')}"`
+          )
+          .join('\n\n')
+      : '';
+
+  const fewShotBlock =
+    pairSelection.selected.length > 0
+      ? `[상황별 내 실제 답장 레퍼런스 (${pairSelection.selected.length}쌍) — 말의 길이, 종결어미, 반응 온도만 본떠 새 문장을 만드세요]\n` +
+        pairSelection.selected
+          .map(
+            (p, idx) =>
+              `예시 ${idx + 1})\n상대: ${p.incoming.replace(/\n+/g, ' ')}\n나: ${p.reply.replace(/\n+/g, ' / ')}`
+          )
+          .join('\n\n')
+      : '';
+
+  const buildStage2Sys = (retryHint?: string) =>
+    [
+      '당신은 AI 챗봇이 아니라, 아래 [핵심 전달 뜻]을 실제 한국인 사용자 본인의 카카오톡 말투로 번역해 내는 [말투 변환기]입니다.',
+      'AI 비서 특유의 친절함, 설명조("그렇구나!", "재밌어 보이네", "좋은 생각이다"), 과한 감탄사(!)를 완전히 버리고, 아래 실측 문체 지문과 실제 예시처럼 툭 던지듯 작성하세요.',
+      isFormalRoom
+        ? `[방 관계 제약] 직장/격식 대화방이므로 반드시 예의를 갖춘 존댓말(해요체/합쇼체)로 변환하세요.`
+        : '',
+      formatStyleDnaBlock(dna),
+      params.styleSummary?.trim()
+        ? `[말투 핵심 요약${params.toneName ? `: "${params.toneName}"` : ''}]\n${params.styleSummary.trim()}`
+        : '',
+      rawSamples.length > 0
+        ? `[내 실제 카톡 발화 샘플 (${rawSamples.length}개)]\n${rawSamples.map((l) => `- ${l}`).join('\n')}`
+        : '',
+      buildToneModerationRules(params.settings, recentOutgoingTurns, dna),
+      `[후보 생성 규칙]\n서로 다른 결(1: 초단문/리액션형, 2: 평소 리듬형, 3: 티키타카 되묻기형, 4: 무심·담백형)로 4개의 후보를 만드세요. ${splitRule}`,
+      retryHint ? `[재작성 필수 지침]\n${retryHint}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+  const shortContextTail = historyLines.slice(-4).join('\n');
+  const stage2Input = [
+    fewShotBlock,
+    antiExamplesBlock,
+    shortContextTail
+      ? `[직전 대화 톤 참고 (내용 연결용 — 직전 내 어투가 어색했어도 무시하고 내 실제 말투만 쓰세요)]\n${shortContextTail}`
+      : '',
+    `[방금 받은 상대 메시지]\n[${params.incomingSender}]: ${params.incomingText}`,
+    `[1단계에서 확정된 답장 계획]\n- 상황 파악: ${plan.situationAnalysis}\n- 전달할 핵심 뜻(coreMeaning): ${plan.coreMeaning}\n- 반응 결: ${plan.targetToneAngle}` +
+      (plan.mustMentionFacts.length > 0
+        ? `\n- 반드시 포함할 팩트: ${plan.mustMentionFacts.join(', ')}`
+        : ''),
+    '위 [전달할 핵심 뜻]을 빠뜨리지 않으면서, 내 실제 카톡 말투로 번역한 4가지 후보(candidates)를 생성하세요.',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  const stage2Raw = await runInteractionWithFallback(params.ai, {
+    input: stage2Input,
+    systemInstruction: buildStage2Sys(),
+    schema: STAGE2_STYLE_CANDIDATES_SCHEMA,
+    thinkingLevel: 'low',
+    primaryTimeoutMs: 9000,
+    fallbackTimeoutMs: 9000,
+  });
+
+  if (!stage2Raw.text) {
+    const err = new Error('AI가 빈 응답을 반환했습니다. 다시 시도해 주세요.') as Error & {
+      statusCode?: number;
+    };
+    err.statusCode = 502;
+    throw err;
+  }
+
+  let modelUsed = stage2Raw.modelUsed;
+  const parsedCandidates = parseStyleCandidates(stage2Raw.text);
+
+  // =========================================================================
+  // STAGE 3: Best-of-N Style Centroid + DPO Reranker (Fast OCI CPU scoring)
+  // =========================================================================
+  let ranked = await rerankStyleCandidates({
+    ai: params.ai,
+    candidates: parsedCandidates,
+    styleCentroid,
+    dna,
+    settings: params.settings,
+    recentOutgoingTurns,
+    antiExamples: pairSelection.antiExamples,
+    forceBanmalCheck,
+    isFormalRoom,
+    splitEnabled: params.splitReplyEnabled,
+  });
+
+  let replyBubbles = ranked.bestBubbles;
+
+  // Safety rescue if even the top-ranked candidate triggered a hard defect
+  if (replyBubbles.length === 0 || ranked.hardIssue) {
+    const rescueIssue = ranked.hardIssue || '더 자연스러운 내 카톡 말투로 4개 후보를 다시 생성하세요.';
+    const rescueRaw = await runInteractionWithFallback(params.ai, {
+      input:
+        stage2Input +
+        `\n\n(이전 최고 후보 "${replyBubbles.join(' / ')}" 이(가) 다음 이유로 반려되었습니다: ${rescueIssue})`,
+      systemInstruction: buildStage2Sys(rescueIssue),
+      schema: STAGE2_STYLE_CANDIDATES_SCHEMA,
+      preferFastModel: true,
+      fallbackTimeoutMs: 7000,
+    });
+    if (rescueRaw.text) {
+      const rescueCandidates = parseStyleCandidates(rescueRaw.text);
+      if (rescueCandidates.length > 0) {
+        const reRanked = await rerankStyleCandidates({
+          ai: params.ai,
+          candidates: rescueCandidates,
+          styleCentroid,
+          dna,
+          settings: params.settings,
+          recentOutgoingTurns,
+          antiExamples: pairSelection.antiExamples,
+          forceBanmalCheck,
+          isFormalRoom,
+          splitEnabled: params.splitReplyEnabled,
+        });
+        if (reRanked.bestBubbles.length > 0) {
+          replyBubbles = reRanked.bestBubbles;
+          ranked = reRanked;
+          modelUsed = rescueRaw.modelUsed;
+        }
+      }
+    }
+  }
+
+  if (replyBubbles.length === 0) {
+    replyBubbles = [plan.coreMeaning];
+  }
+
+  const usedMemSet = new Set(plan.usedMemoryIds);
+  const usedMemories = memorySelection.memories
+    .filter((m) => usedMemSet.has(m.id))
+    .map((m) => ({ id: m.id, title: m.title, scope: m.scope }));
+
+  return {
+    replyText: replyBubbles.join('\n'),
+    replyBubbles,
+    modelUsed,
+    insights: {
+      situationAnalysis: plan.situationAnalysis,
+      replyIntent: plan.replyIntent,
+      coreMeaning: plan.coreMeaning,
+      memoryDecision:
+        memorySelection.memories.length === 0
+          ? '현재 대화와 무관해 장기 기억 0건 참조'
+          : plan.memoryDecision || (usedMemories.length > 0 ? '맥락 연관 기억 반영' : '사용 안 함'),
+      usedMemories,
+      matchedPairsCount: pairSelection.selected.length,
+      usedAntiExamplesCount: pairSelection.antiExamples.length,
+      candidateCount: ranked.candidateCount,
+      selectedStyleScore: ranked.bestScore,
+      pipelineMode: 'two_stage_rerank',
+      retrievalMethod:
+        pairSelection.method === 'semantic' || memorySelection.method === 'semantic'
+          ? 'semantic'
+          : 'lexical',
+    },
+  };
 }
 
 export async function generateKakaoReply(params: {
@@ -679,146 +1722,37 @@ export async function generateKakaoReply(params: {
   toneProfile?: ToneProfile | null;
   memories?: PersonaMemory[];
   extraInstruction?: string;
-}): Promise<{ replyText: string; replyBubbles: string[]; modelUsed: string }> {
+}): Promise<{
+  replyText: string;
+  replyBubbles: string[];
+  modelUsed: string;
+  insights: ReplyInsights;
+}> {
   const ai = getAiClient();
   const toneSettings: ToneSettings = params.toneProfile?.settings ?? { ...DEFAULT_TONE_SETTINGS };
-  const recentOutgoingTurns = extractRecentOutgoingTurns(params.contextMessages, 6);
 
-  const roomTypeGuide =
-    params.room.roomType === 'group'
-      ? `이 대화방은 여러 명이 참여하는 카카오톡 단톡방("${params.room.displayName}")입니다. 발신자("${params.incomingSender}")의 메시지에 자연스럽게 호응하되 흐름을 해치지 않도록 간결하게 답하세요.`
-      : `이 대화방은 "${params.room.displayName}"님과의 1:1 카카오톡 대화입니다.`;
-
-  const toneSection = buildToneSection(
-    params.toneProfile,
-    params.incomingText,
-    recentOutgoingTurns
-  );
-  const memorySection = buildMemorySection(
-    params.memories,
-    params.room.id,
-    params.incomingText,
-    params.contextMessages,
-    params.incomingSender,
-    `${params.room.displayName} ${params.room.roomKey}`
-  );
-  const moderationSection = buildToneModerationRules(toneSettings, recentOutgoingTurns);
-
-  const effectiveSplit = params.room.splitReplyEnabled && toneSettings.splitLevel !== 'single';
-  const splitRuleSection = effectiveSplit
-    ? `[연속 말풍선 나누기 규칙]
-실제 카카오톡처럼 한 문단에 길게 쓰지 말고, 말의 호흡에 따라 1~${toneSettings.splitLevel === 'frequent' ? '3' : '2'}개의 짧은 말풍선으로 나눠 작성하세요.
-- 예시 1) 상대: "이거 개재밌지않나?" →
-?
-음 그정둔가
-- 예시 2) 상대: "오늘 7시에 강남역 어때?" →
-오 좋지 ㅋㅋ
-11번 출구 앞에서 볼까
-- 예시 3) 단답이 자연스러운 경우("ㅇㅇ 알겠어") → 한 줄만 출력
-각 말풍선은 반드시 줄바꿈(\\n)으로만 구분하고, 번호나 불릿(-, 1.)을 붙이지 마세요. 한 단어를 글자마다 쪼개지 마세요.`
-    : `[답장 형식 규칙]
-줄바꿈으로 여러 말풍선을 나누지 말고 하나의 자연스러운 카톡 메시지로만 작성하세요.`;
-
-  const buildSystemInstruction = (retryHint?: string) =>
-    [
-      '당신은 사용자의 카카오톡 답장을 대신 작성하는 AI 비서입니다.',
-      roomTypeGuide,
-      `[대화방 페르소나 및 관계 지침]\n${params.room.personaPrompt}`,
-      memorySection,
-      toneSection,
-      toneSection
-        ? '[말투 적용 우선순위]\n대화의 내용 방향과 호칭·예의 수준은 대화방 페르소나를 따르되, 문장 끝맺음·어투·추임새·문장 길이·기호 습관은 [학습된 내 실제 말투 스타일]과 대화 예시를 참고해 자연스럽게 작성하세요.'
-        : '',
-      moderationSection,
-      params.myStatusNote?.trim()
-        ? `[현재 내 상태 및 일정 메모]\n${params.myStatusNote.trim()}\n(상대가 지금 뭐하냐거나 일정/연락 가능 여부를 물으면 위 상태를 자연스럽게 반영하세요.)`
-        : '',
-      `[전역 안전 규칙]\n${params.globalGuardrails}`,
-      splitRuleSection,
-      params.extraInstruction
-        ? `[사용자 추가 수정 요청]\n${params.extraInstruction}`
-        : '',
-      retryHint ? `[재작성 필수 지침]\n${retryHint}` : '',
-      '출력 형식 규칙: 인사말이나 따옴표, 부가 설명 없이 실제 카카오톡으로 바로 보낼 순수 답장 텍스트만 출력하세요.',
-    ]
-      .filter(Boolean)
-      .join('\n\n');
-
-  const historyLines = params.contextMessages
-    .slice(-Math.max(1, params.room.contextWindow))
-    .map((m) => {
-      const speaker = m.direction === 'outgoing' ? '나' : m.senderName;
-      return `[${speaker}]: ${m.content}`;
-    });
-
-  const promptContents = [
-    historyLines.length > 0
-      ? `[최근 대화 맥락 (${historyLines.length}건)]\n${historyLines.join('\n')}`
-      : '[최근 대화 맥락 없음]',
-    `[방금 도착한 새 메시지]\n[${params.incomingSender}]: ${params.incomingText}`,
-    effectiveSplit
-      ? `위 맥락과 새 메시지에 어울리게 1~${toneSettings.splitLevel === 'frequent' ? '3' : '2'}줄 이내의 자연스럽고 새로운 카톡 답장을 작성하세요. 직전 내 답장을 따라하거나 반복하지 마세요.`
-      : '위 맥락과 새 메시지에 어울리는 가장 자연스럽고 새로운 답장 한 가지를 작성하세요.',
-  ].join('\n\n');
-
-  const firstAttempt = await generateWithModelFallback(ai, {
-    contents: promptContents,
-    config: {
-      systemInstruction: buildSystemInstruction(),
-    },
-  });
-  if (!firstAttempt.text) {
-    const err = new Error('AI가 빈 응답을 반환했습니다. 다시 시도해 주세요.') as Error & {
-      statusCode?: number;
-    };
-    err.statusCode = 502;
-    throw err;
-  }
-
-  let replyBubbles = parseReplyBubbles(
-    firstAttempt.text,
-    params.room.splitReplyEnabled,
-    toneSettings.splitLevel
-  );
-  let modelUsed = firstAttempt.modelUsed;
-
-  const issue = detectReplyIssue({
-    replyBubbles,
-    recentOutgoingTurns,
+  return runTwoStageStyleReplyPipeline({
+    ai,
+    roomDisplayName: params.room.displayName,
+    roomType: params.room.roomType,
+    roomId: params.room.id,
+    personaPrompt: params.room.personaPrompt,
+    relationshipPreset: params.room.relationshipPreset,
+    contextWindowLimit: params.room.contextWindow,
+    splitReplyEnabled: params.room.splitReplyEnabled,
+    contextMessages: params.contextMessages,
+    incomingSender: params.incomingSender,
+    incomingText: params.incomingText,
+    globalGuardrails: params.globalGuardrails,
+    myStatusNote: params.myStatusNote,
+    toneName: params.toneProfile?.name,
+    styleSummary: params.toneProfile?.styleSummary,
+    sampleMessages: params.toneProfile?.sampleMessages ?? [],
+    conversationPairs: params.toneProfile?.conversationPairs ?? [],
     settings: toneSettings,
+    memories: params.memories,
+    extraInstruction: params.extraInstruction,
   });
-
-  if (issue) {
-    const retryAttempt = await generateWithModelFallback(ai, {
-      contents:
-        promptContents +
-        `\n\n(방금 초안 "${replyBubbles.join(' / ')}" 은(는) 다음 이유로 반려되었습니다: ${issue})`,
-      config: {
-        systemInstruction: buildSystemInstruction(issue),
-      },
-      preferFastModel: true,
-      fallbackTimeoutMs: 6500,
-    });
-    if (retryAttempt.text) {
-      const retriedBubbles = parseReplyBubbles(
-        retryAttempt.text,
-        params.room.splitReplyEnabled,
-        toneSettings.splitLevel
-      );
-      if (retriedBubbles.length > 0) {
-        replyBubbles = retriedBubbles;
-        modelUsed = retryAttempt.modelUsed;
-      }
-    }
-  }
-
-  const replyText = replyBubbles.join('\n');
-
-  return {
-    replyText,
-    replyBubbles,
-    modelUsed,
-  };
 }
 
 export async function analyzeToneSamples(params: {
@@ -840,80 +1774,82 @@ export async function analyzeToneSamples(params: {
   const samples = params.sampleMessages
     .map((s) => s.trim())
     .filter(Boolean)
-    .slice(0, 50);
-  const pairs = (params.conversationPairs ?? []).slice(0, 20);
+    .slice(0, 80);
+  const pairs = (params.conversationPairs ?? []).slice(0, 40);
 
   if (samples.length < 2 && pairs.length < 2) {
-    const err = new Error('말투를 정확히 분석하려면 최소 2개 이상의 본인 문장이나 대화 쌍을 입력해 주세요.') as Error & {
-      statusCode?: number;
-    };
+    const err = new Error(
+      '말투를 정확히 분석하려면 최소 2개 이상의 본인 문장이나 대화 쌍을 입력해 주세요.'
+    ) as Error & { statusCode?: number };
     err.statusCode = 400;
     throw err;
   }
 
+  const dna = computeStyleDna(samples, pairs);
+  const dnaText = formatStyleDnaBlock(dna);
+
   const prompt = [
     `말투 프로필 이름: ${params.name}`,
     params.userNotes?.trim() ? `사용자 본인 설명: ${params.userNotes.trim()}` : '',
+    dnaText,
     pairs.length > 0
       ? `[실제 대화 맥락별 답장 예시 (${pairs.length}쌍)]\n` +
-        pairs.map((p, i) => `${i + 1}. 상대: "${p.incoming}" → 나: "${p.reply.replace(/\n+/g, ' / ')}"`).join('\n')
+        pairs
+          .map((p, i) => `${i + 1}. 상대: "${p.incoming}" → 나: "${p.reply.replace(/\n+/g, ' / ')}"`)
+          .join('\n')
       : '',
     samples.length > 0
       ? `[사용자가 실제로 보낸 카카오톡 문장 샘플 (${samples.length}개)]\n` +
         samples.map((line, i) => `${i + 1}. ${line}`).join('\n')
       : '',
     '',
-    '위 데이터를 정밀 분석해 AI가 이 사람의 말투를 자연스럽게 재현할 수 있도록 특징과 균형 잡힌 모방 지침을 작성해 주세요. 주의: 특정 욕설이나 "ㄱ-" 같은 기호를 매번 반복하도록 유도하지 말고, 평소 빈도와 어미·호흡·띄어쓰기 중심으로 서술하세요.',
+    '위 실측 통계와 실제 발화를 분석해 AI가 챗봇 냄새 없이 이 사람의 카톡 리듬과 어미를 재현할 수 있는 특징과 모방 핵심 요약을 작성해 주세요. 특정 욕설이나 "ㄱ-" 같은 기호를 매번 반복하라고 지시하지 말고, 실제 비율과 문장 호흡 중심으로 서술하세요.',
   ]
     .filter(Boolean)
     .join('\n\n');
 
-  const { text: rawJsonText, modelUsed } = await generateWithModelFallback(ai, {
-    contents: prompt,
+  const { text: rawJsonText, modelUsed } = await runInteractionWithFallback(ai, {
+    input: prompt,
     primaryTimeoutMs: 14000,
     fallbackTimeoutMs: 15000,
-    config: {
-      systemInstruction:
-        '당신은 한국어 메신저 말투(어투, 종결어미, ㅋㅋ/ㅎㅎ 빈도, 띄어쓰기, 구어체, 호칭 습관)를 정밀 분석해 과장이나 반복 도배 없이 자연스러운 스타일 복제 지침을 생성하는 전문가입니다.',
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          endingStyle: {
-            type: Type.STRING,
-            description: '자주 쓰는 종결어미와 높임말/반말 패턴 (예: ~임, ~함, ~듯, ~냐 등)',
-          },
-          punctuationHabit: {
-            type: Type.STRING,
-            description: 'ㅋㅋ/ㅎㅎ, 물결(~), 느낌표, 마침표(..) 및 자음 이모티콘 사용 빈도',
-          },
-          sentenceLength: {
-            type: Type.STRING,
-            description: '문장 길이와 호흡 (단문 위주, 1~2줄 호흡 등)',
-          },
-          vocabularyTone: {
-            type: Type.STRING,
-            description: '어휘 분위기, 추임새, 띄어쓰기/표기 습관',
-          },
-          styleSummary: {
-            type: Type.STRING,
-            description:
-              '답장 생성 AI에게 바로 전달할 수 있는 4~6문장의 균형 잡힌 말투 모방 지침 (욕설 남용 및 동일 표현 반복 금지 포함)',
-          },
+    systemInstruction:
+      '당신은 한국어 메신저 말투(종결어미, 구어체 리듬, 문장 길이, 띄어쓰기, 감정 온도)를 실측 데이터 기반으로 정밀 요약하는 언어 분석가입니다.',
+    schema: {
+      type: 'object',
+      properties: {
+        endingStyle: {
+          type: 'string',
+          description: '자주 쓰는 종결어미와 높임말/반말 패턴 (예: ~임, ~함, ~듯, ~냐 등)',
         },
-        required: [
-          'endingStyle',
-          'punctuationHabit',
-          'sentenceLength',
-          'vocabularyTone',
-          'styleSummary',
-        ],
+        punctuationHabit: {
+          type: 'string',
+          description: 'ㅋㅋ/ㅎㅎ, 물결(~), 느낌표, 마침표(..) 및 자음 이모티콘 사용 빈도',
+        },
+        sentenceLength: {
+          type: 'string',
+          description: '문장 길이와 호흡 (단문 위주, 1~2줄 호흡 등)',
+        },
+        vocabularyTone: {
+          type: 'string',
+          description: '어휘 분위기, 추임새, 띄어쓰기/표기 습관',
+        },
+        styleSummary: {
+          type: 'string',
+          description:
+            '답장 생성 시 참고할 4~6문장의 균형 잡힌 말투 요약 (AI식 과잉 친절 금지 및 과적합 방지 포함)',
+        },
       },
+      required: [
+        'endingStyle',
+        'punctuationHabit',
+        'sentenceLength',
+        'vocabularyTone',
+        'styleSummary',
+      ],
     },
   });
 
-  const rawJson = rawJsonText || '{}';
-  const parsed = JSON.parse(rawJson) as {
+  const parsed = JSON.parse(rawJsonText || '{}') as {
     endingStyle?: string;
     punctuationHabit?: string;
     sentenceLength?: string;
@@ -953,6 +1889,7 @@ export async function refineToneProfile(params: {
   modelUsed: string;
 }> {
   const ai = getAiClient();
+  const dna = computeStyleDna(params.sampleMessages, params.conversationPairs);
 
   const profanityDesc =
     params.settings.profanityLevel === 'none'
@@ -975,13 +1912,14 @@ export async function refineToneProfile(params: {
 
   const prompt = [
     `프로필 이름: ${params.name}`,
+    formatStyleDnaBlock(dna),
     `[현재 말투 복제 지침 원문]\n${params.styleSummary || '(지침 없음)'}`,
     params.sampleMessages.length > 0
-      ? `[기존 문장 샘플]\n${params.sampleMessages.slice(0, 15).join('\n')}`
+      ? `[기존 문장 샘플]\n${params.sampleMessages.slice(0, 20).join('\n')}`
       : '',
     params.conversationPairs.length > 0
       ? `[기존 대화 쌍]\n${params.conversationPairs
-          .slice(0, 10)
+          .slice(0, 14)
           .map((p) => `- ${p.incoming} -> ${p.reply.replace(/\n+/g, ' / ')}`)
           .join('\n')}`
       : '',
@@ -991,45 +1929,42 @@ export async function refineToneProfile(params: {
 - 기호 빈도: ${emoticonDesc}
 - 반복 방지: ${params.settings.antiRepetition ? '매 턴 새로운 표현 사용, 직전 반응 재사용 금지' : '일반'}`,
     '',
-    '위 원문 말투 지침의 개성(반말 어미, ~임/~함/~듯/~냐, 무심한 친구 톤, 띄어쓰기/표기 습관, 구어체 말머리)은 살리되, AI가 특정 욕설("지랄하네", "ㅅㅂ", "꺼져")이나 "ㄱ-"을 도배하거나 한 단어를 여러 줄로 과도하게 쪼개는 부작용을 막도록 지침을 매끄럽게 다듬어 주세요. 또한 이 말투를 학습시키기 좋은 현실적인 [상대 말 -> 내 답장] 대화 쌍 예시 8개도 함께 만들어 주세요(친구 장난, 약속 잡기, 게임/근황, 질문, 칭찬/핀잔 등 다양한 상황 포함).',
+    '위 원문 말투 지침의 개성(반말/존댓말 어미, 실제 문장 길이, 띄어쓰기/표기 습관, 구어체 말머리)은 살리되, AI가 특정 욕설이나 "ㄱ-"을 도배하거나 챗봇처럼 길고 친절하게 쓰는 부작용을 막도록 지침을 다듬어 주세요. 또한 이 말투를 학습시키기 좋은 현실적인 [상대 말 -> 내 답장] 대화 쌍 예시 8개도 함께 만들어 주세요.',
   ]
     .filter(Boolean)
     .join('\n\n');
 
-  const { text: rawJsonText, modelUsed } = await generateWithModelFallback(ai, {
-    contents: prompt,
+  const { text: rawJsonText, modelUsed } = await runInteractionWithFallback(ai, {
+    input: prompt,
     primaryTimeoutMs: 14000,
     fallbackTimeoutMs: 15000,
-    config: {
-      systemInstruction:
-        '당신은 카톡 말투 AI 페르소나를 튜닝하는 프롬프트 엔지니어이자 데이터 큐레이터입니다. AI 모델이 욕설이나 특정 이모티콘("ㄱ-")에 과적합되어 같은 말만 반복하는 문제를 해결하고, 자연스럽고 다양한 대화 예시(Few-Shot 쌍)를 생성합니다.',
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          refinedStyleSummary: {
-            type: Type.STRING,
-            description:
-              '부작용(욕설 과다, ㄱ- 도배, 단어 단위 줄바꿈, 동일 문구 반복)이 제거되고 실제 말투 개성만 정교하게 정리된 한국어 말투 지침',
-          },
-          suggestedPairs: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                incoming: { type: Type.STRING, description: '친구가 보낸 카톡 메시지' },
-                reply: {
-                  type: Type.STRING,
-                  description:
-                    '이 말투로 작성한 자연스러운 답장 (줄바꿈이 필요하면 \\n으로 구분, 1~2줄 위주, 욕설 배제/절제)',
-                },
+    systemInstruction:
+      '당신은 카톡 말투 AI 페르소나를 튜닝하는 데이터 큐레이터입니다. 과적합과 챗봇 문체를 제거하고 실제 한국어 카톡 대화 예시(Few-Shot 쌍)를 구성합니다.',
+    schema: {
+      type: 'object',
+      properties: {
+        refinedStyleSummary: {
+          type: 'string',
+          description:
+            '부작용(욕설 과다, ㄱ- 도배, AI 챗봇 문체, 동일 문구 반복)이 제거되고 실제 말투 개성만 정리된 한국어 말투 지침',
+        },
+        suggestedPairs: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              incoming: { type: 'string', description: '친구가 보낸 카톡 메시지' },
+              reply: {
+                type: 'string',
+                description:
+                  '이 말투로 작성한 자연스러운 답장 (줄바꿈이 필요하면 \\n으로 구분, 1~2줄 위주)',
               },
-              required: ['incoming', 'reply'],
             },
+            required: ['incoming', 'reply'],
           },
         },
-        required: ['refinedStyleSummary', 'suggestedPairs'],
       },
+      required: ['refinedStyleSummary', 'suggestedPairs'],
     },
   });
 
@@ -1074,116 +2009,60 @@ export async function previewToneReply(params: {
   incomingText: string;
   situationHint?: string;
   splitReplyEnabled?: boolean;
-}): Promise<{ replyText: string; replyBubbles: string[]; modelUsed: string }> {
+}): Promise<{
+  replyText: string;
+  replyBubbles: string[];
+  modelUsed: string;
+  insights: ReplyInsights;
+}> {
   const ai = getAiClient();
   const settings = params.settings ?? { ...DEFAULT_TONE_SETTINGS };
-  const recentOutgoingTurns = (params.recentTurns ?? []).map((t) => t.reply).filter(Boolean);
+  const pairs = params.conversationPairs ?? [];
 
-  const toneSection = buildToneSection(
-    {
-      name: params.name,
-      styleSummary: params.styleSummary,
-      sampleMessages: params.sampleMessages,
-      conversationPairs: params.conversationPairs ?? [],
-      settings,
-    },
-    params.incomingText,
-    recentOutgoingTurns
-  );
-  const memorySection = buildMemorySection(
-    params.memories,
-    undefined,
-    params.incomingText,
-    []
-  );
-  const moderationSection = buildToneModerationRules(settings, recentOutgoingTurns);
-
-  const splitEnabled = Boolean(params.splitReplyEnabled) && settings.splitLevel !== 'single';
-  const splitHint = splitEnabled
-    ? `말의 호흡에 따라 1~${settings.splitLevel === 'frequent' ? '3' : '2'}개의 짧은 카톡 말풍선으로 나눠 줄바꿈(\\n)으로 구분해 출력하세요. 한 단어를 글자 단위로 쪼개지 마세요.`
-    : '따옴표나 설명 없이 실제 카톡으로 보낼 순수 답장 한 건만 출력하세요.';
-
-  const buildSys = (retryHint?: string) =>
-    [
-      '당신은 사용자의 평소 카톡 말투를 자연스럽게 복제해 답장을 작성하는 AI입니다.',
-      memorySection,
-      toneSection,
-      moderationSection,
-      params.situationHint?.trim() ? `[상황 설정]\n${params.situationHint.trim()}` : '',
-      `출력 형식: ${splitHint}`,
-      retryHint ? `[재작성 필수 지침]\n${retryHint}` : '',
-    ]
-      .filter(Boolean)
-      .join('\n\n');
-
-  const recentHistoryBlock =
-    params.recentTurns && params.recentTurns.length > 0
-      ? `[방금 전까지 이어진 테스트 대화]\n` +
-        params.recentTurns
-          .slice(-6)
-          .map((t) => `[상대]: ${t.incoming}\n[나]: ${t.reply.replace(/\n+/g, ' / ')}`)
-          .join('\n') +
-        '\n\n'
-      : '';
-
-  const userContents = `${recentHistoryBlock}[상대방이 보낸 카톡]\n${params.incomingText}\n\n학습된 내 말투로 자연스럽게 답장해 보세요. 직전 내 답장과 같은 표현을 반복하지 마세요.`;
-
-  const firstAttempt = await generateWithModelFallback(ai, {
-    contents: userContents,
-    config: {
-      systemInstruction: buildSys(),
-    },
-  });
-  if (!firstAttempt.text) {
-    const err = new Error('미리보기 답장을 생성하지 못했습니다.') as Error & {
-      statusCode?: number;
-    };
-    err.statusCode = 502;
-    throw err;
-  }
-
-  let replyBubbles = parseReplyBubbles(
-    firstAttempt.text,
-    Boolean(params.splitReplyEnabled),
-    settings.splitLevel
-  );
-  let modelUsed = firstAttempt.modelUsed;
-
-  const issue = detectReplyIssue({
-    replyBubbles,
-    recentOutgoingTurns,
-    settings,
-  });
-
-  if (issue) {
-    const retryAttempt = await generateWithModelFallback(ai, {
-      contents:
-        userContents +
-        `\n\n(방금 초안 "${replyBubbles.join(' / ')}" 은(는) 다음 이유로 반려됨: ${issue})`,
-      config: {
-        systemInstruction: buildSys(issue),
-      },
-      preferFastModel: true,
-      fallbackTimeoutMs: 6500,
+  const syntheticContextMessages: ChatMessage[] = [];
+  (params.recentTurns ?? []).slice(-6).forEach((t, idx) => {
+    syntheticContextMessages.push({
+      id: `prev_in_${idx}`,
+      roomId: 'preview',
+      senderName: '상대',
+      direction: 'incoming',
+      content: t.incoming,
+      status: 'auto_sent',
+      source: 'simulator',
+      createdAt: new Date().toISOString(),
     });
-    if (retryAttempt.text) {
-      const retried = parseReplyBubbles(
-        retryAttempt.text,
-        Boolean(params.splitReplyEnabled),
-        settings.splitLevel
-      );
-      if (retried.length > 0) {
-        replyBubbles = retried;
-        modelUsed = retryAttempt.modelUsed;
-      }
-    }
-  }
+    syntheticContextMessages.push({
+      id: `prev_out_${idx}`,
+      roomId: 'preview',
+      senderName: '나',
+      direction: 'outgoing',
+      content: t.reply,
+      status: 'auto_sent',
+      source: 'simulator',
+      createdAt: new Date().toISOString(),
+    });
+  });
 
-  return {
-    replyText: replyBubbles.join('\n'),
-    replyBubbles,
-    modelUsed,
-  };
+  return runTwoStageStyleReplyPipeline({
+    ai,
+    roomDisplayName: params.name || '내 말투 미리보기',
+    roomType: 'direct',
+    roomId: undefined,
+    personaPrompt: '친한 친구/일반 지인과의 카톡 대화',
+    relationshipPreset: 'friend',
+    contextWindowLimit: 12,
+    splitReplyEnabled: Boolean(params.splitReplyEnabled),
+    contextMessages: syntheticContextMessages,
+    incomingSender: '상대',
+    incomingText: params.incomingText,
+    situationHint: params.situationHint,
+    toneName: params.name,
+    styleSummary: params.styleSummary,
+    sampleMessages: params.sampleMessages,
+    conversationPairs: pairs,
+    settings,
+    memories: params.memories,
+  });
 }
 
 export async function extractSelfMemoryFromKakao(params: {
@@ -1231,70 +2110,67 @@ export async function extractSelfMemoryFromKakao(params: {
       params.speakerName +
       '") 본인에 대한 장기 기억 10~18건 (기본정보·거주지·생일/복무, 주 게임·포지션·캐릭터·서버, 스포츠 응원팀/투자/개발 관심사, 방 친구들의 이름과 별명/관계, 음식/음악 취향, 최근 겪은 주요 사건·근황). 대화에 없는 내용은 절대 추측하지 마세요.\n' +
       '2) styleSummary: 이 사람의 실제 카톡 말투(어미, 호흡, 띄어쓰기/오타 습관, 추임새, 기호 비율)를 균형 있게 모방하는 5~7문장 프롬프트 지침 (특정 욕설이나 "ㄱ-"을 매번 반복하지 않도록 실제 사용 빈도 반영).\n' +
-      '3) curatedPairs: 위 로그 기반의 자연스러운 [상대 말 -> 내 답장] Few-Shot 예시 10~14쌍 (단조로운 욕설/반복 답장 제외, 질문·잡담·게임·근황·반응 골고루 포함).',
+      '3) curatedPairs: 위 로그 기반의 자연스러운 [상대 말 -> 내 답장] Few-Shot 예시 12~16쌍 (단조로운 욕설/반복 답장 제외, 질문·잡담·게임·근황·반응 골고루 포함).',
   ]
     .filter(Boolean)
     .join('\n\n');
 
-  const { text: rawJson, modelUsed } = await generateWithModelFallback(ai, {
-    contents: prompt,
+  const { text: rawJson, modelUsed } = await runInteractionWithFallback(ai, {
+    input: prompt,
     primaryTimeoutMs: 16000,
     fallbackTimeoutMs: 18000,
-    config: {
-      systemInstruction:
-        '당신은 한국어 메신저 로그에서 화자의 정체성·취미·인간관계·취향을 사실 기반으로 구조화하고, 과적합 없는 자연스러운 말투 복제 지침과 Few-Shot 예시를 추출하는 전문가입니다.',
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          memories: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                category: {
-                  type: Type.STRING,
-                  description:
-                    'identity | hobby_game | interest | relationship | preference | life_event 중 하나',
-                },
-                title: {
-                  type: Type.STRING,
-                  description: '기억 항목의 짧은 제목 (예: 롤 주 포지션, 응원 야구팀, 단톡방 별명)',
-                },
-                fact: {
-                  type: Type.STRING,
-                  description: '대화에서 확인된 간결하고 정확한 사실 서술 1문장',
-                },
-                keywords: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                  description: '이 기억을 불러올 연관 키워드 2~5개',
-                },
+    systemInstruction:
+      '당신은 한국어 메신저 로그에서 화자의 정체성·취미·인간관계·취향을 사실 기반으로 구조화하고, 과적합 없는 자연스러운 말투 복제 지침과 Few-Shot 예시를 추출하는 전문가입니다.',
+    schema: {
+      type: 'object',
+      properties: {
+        memories: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              category: {
+                type: 'string',
+                description:
+                  'identity | hobby_game | interest | relationship | preference | life_event 중 하나',
               },
-              required: ['category', 'title', 'fact', 'keywords'],
-            },
-          },
-          styleSummary: {
-            type: Type.STRING,
-            description: '욕설/기호 도배를 방지하고 실제 말투의 리듬·어미·습관을 반영한 말투 복제 지침',
-          },
-          curatedPairs: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                incoming: { type: Type.STRING, description: '상대방이 보낸 말' },
-                reply: {
-                  type: Type.STRING,
-                  description: '이 화자의 실제 말투로 작성한 답장 (여러 줄이면 \\n으로 구분)',
-                },
+              title: {
+                type: 'string',
+                description: '기억 항목의 짧은 제목 (예: 롤 주 포지션, 응원 야구팀, 단톡방 별명)',
               },
-              required: ['incoming', 'reply'],
+              fact: {
+                type: 'string',
+                description: '대화에서 확인된 간결하고 정확한 사실 서술 1문장',
+              },
+              keywords: {
+                type: 'array',
+                items: { type: 'string' },
+                description: '이 기억을 불러올 연관 키워드 2~5개',
+              },
             },
+            required: ['category', 'title', 'fact', 'keywords'],
           },
         },
-        required: ['memories', 'styleSummary', 'curatedPairs'],
+        styleSummary: {
+          type: 'string',
+          description: '욕설/기호 도배를 방지하고 실제 말투의 리듬·어미·습관을 반영한 말투 복제 지침',
+        },
+        curatedPairs: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              incoming: { type: 'string', description: '상대방이 보낸 말' },
+              reply: {
+                type: 'string',
+                description: '이 화자의 실제 말투로 작성한 답장 (여러 줄이면 \\n으로 구분)',
+              },
+            },
+            required: ['incoming', 'reply'],
+          },
+        },
       },
+      required: ['memories', 'styleSummary', 'curatedPairs'],
     },
   });
 
@@ -1334,7 +2210,7 @@ export async function extractSelfMemoryFromKakao(params: {
 
   const curatedPairs: ToneConversationPair[] = (parsed.curatedPairs ?? [])
     .filter((p) => p.incoming?.trim() && p.reply?.trim())
-    .slice(0, 16)
+    .slice(0, 18)
     .map((p, idx) => ({
       id: `pair_kakaox_${Date.now()}_${idx}`,
       incoming: p.incoming!.trim(),
@@ -1393,45 +2269,42 @@ export async function consolidateChatMemories(params: {
       '- 모든 방에서 공통으로 사실인 본인(나)의 기본 정보·취미·취향만 scope="global"로 지정하세요.',
   ].join('\n\n');
 
-  const { text: rawJson, modelUsed } = await generateWithModelFallback(ai, {
-    contents: prompt,
+  const { text: rawJson, modelUsed } = await runInteractionWithFallback(ai, {
+    input: prompt,
     primaryTimeoutMs: 12000,
     fallbackTimeoutMs: 13000,
-    config: {
-      systemInstruction:
-        '당신은 메신저 대화에서 일회성 수다를 걸러내고 장기 기억으로 저장할 가치가 있는 사용자 정보·약속·관계 사실만 추출하는 메모리 관리자입니다. 특정 방 인물/약속 기억이 다른 방(global)으로 새지 않도록 scope를 엄격히 분리하세요.',
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          newMemories: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                category: {
-                  type: Type.STRING,
-                  description:
-                    'identity | hobby_game | interest | relationship | preference | life_event 중 하나',
-                },
-                scope: {
-                  type: Type.STRING,
-                  description: '"global" 또는 해당 roomId',
-                },
-                title: { type: Type.STRING, description: '짧은 제목' },
-                fact: { type: Type.STRING, description: '핵심 사실 1문장' },
-                keywords: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                  description: '검색 연관 키워드 2~4개',
-                },
+    systemInstruction:
+      '당신은 메신저 대화에서 일회성 수다를 걸러내고 장기 기억으로 저장할 가치가 있는 사용자 정보·약속·관계 사실만 추출하는 메모리 관리자입니다. 특정 방 인물/약속 기억이 다른 방(global)으로 새지 않도록 scope를 엄격히 분리하세요.',
+    schema: {
+      type: 'object',
+      properties: {
+        newMemories: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              category: {
+                type: 'string',
+                description:
+                  'identity | hobby_game | interest | relationship | preference | life_event 중 하나',
               },
-              required: ['category', 'scope', 'title', 'fact', 'keywords'],
+              scope: {
+                type: 'string',
+                description: '"global" 또는 해당 roomId',
+              },
+              title: { type: 'string', description: '짧은 제목' },
+              fact: { type: 'string', description: '핵심 사실 1문장' },
+              keywords: {
+                type: 'array',
+                items: { type: 'string' },
+                description: '검색 연관 키워드 2~4개',
+              },
             },
+            required: ['category', 'scope', 'title', 'fact', 'keywords'],
           },
         },
-        required: ['newMemories'],
       },
+      required: ['newMemories'],
     },
   });
 
@@ -1464,9 +2337,7 @@ export async function consolidateChatMemories(params: {
       [
         params.room.displayName,
         params.room.roomKey,
-        ...recent
-          .filter((m) => m.direction === 'incoming')
-          .map((m) => m.senderName),
+        ...recent.filter((m) => m.direction === 'incoming').map((m) => m.senderName),
       ]
         .map((s) => s.trim().toLowerCase())
         .filter((s) => s.length >= 2)
@@ -1485,9 +2356,7 @@ export async function consolidateChatMemories(params: {
       const textLower = `${title} ${fact}`.toLowerCase();
       const mentionsRoomParticipant = roomMarkers.some((marker) => textLower.includes(marker));
       const canBeGlobal =
-        m.scope === 'global' &&
-        selfGlobalCats.has(category) &&
-        !mentionsRoomParticipant;
+        m.scope === 'global' && selfGlobalCats.has(category) && !mentionsRoomParticipant;
       return {
         category,
         scope: canBeGlobal ? 'global' : params.room.id,
@@ -1501,4 +2370,3 @@ export async function consolidateChatMemories(params: {
 
   return { newMemories, modelUsed };
 }
-

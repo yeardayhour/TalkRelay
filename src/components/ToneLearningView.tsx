@@ -25,6 +25,7 @@ import {
   type MemoryCategory,
   type PersonaMemory,
   type ProfanityLevel,
+  type ReplyInsights,
   type Room,
   type SplitLevel,
   type ToneConversationPair,
@@ -90,6 +91,7 @@ interface PreviewTurn {
   incoming: string;
   bubbles: string[];
   replyText: string;
+  insights?: ReplyInsights | null;
 }
 
 const MEMORY_CATEGORY_META: Record<MemoryCategory, { label: string; hint: string }> = {
@@ -303,7 +305,7 @@ function extractKakaoDataForSpeaker(
   );
   const uniqueSamples = sampleEvenly(
     uniqueSamplesAll.length >= 10 ? uniqueSamplesAll : Array.from(new Set(myMessages)),
-    60
+    150
   );
 
   // Deduplicate pairs & filter out repetitive single-profanity replies from automatic pool
@@ -319,7 +321,7 @@ function extractKakaoDataForSpeaker(
     }
   }
 
-  const finalPairs = sampleEvenly(uniquePairs, 120);
+  const finalPairs = sampleEvenly(uniquePairs, 800);
   const finalExcerpts = sampleEvenly(richExcerpts, 200);
 
   return {
@@ -457,7 +459,7 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
         .split(/\r?\n/)
         .map((s) => s.trim())
         .filter(Boolean)
-        .slice(0, 80),
+        .slice(0, 150),
     [samplesText]
   );
 
@@ -528,7 +530,7 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
           const additions = suggested.filter(
             (p) => !existingKeys.has(`${p.incoming}::${p.reply}`)
           );
-          return [...prev, ...additions].slice(0, 80);
+          return [...prev, ...additions].slice(0, 1000);
         });
       }
       setNotice(
@@ -616,6 +618,7 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
         incoming,
         bubbles,
         replyText: bubbles.join('\n'),
+        insights: (data.insights as ReplyInsights | undefined) ?? null,
       };
       setPreviewTurns((prev) => [...prev, turn]);
       setPreviewIncoming('');
@@ -638,7 +641,7 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
           reply: rep,
         },
         ...prev,
-      ].slice(0, 200)
+      ].slice(0, 1000)
     );
     setNewPairIncoming('');
     setNewPairReply('');
@@ -653,10 +656,13 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
           id: `pair_fix_${Date.now()}`,
           incoming: turn.incoming,
           reply: corrected,
+          ...(turn.replyText.trim() && turn.replyText.trim() !== corrected
+            ? { rejectedReply: turn.replyText.trim() }
+            : {}),
           note: '교정 학습',
         },
         ...prev,
-      ].slice(0, 200)
+      ].slice(0, 1000)
     );
     setPreviewTurns((prev) =>
       prev.map((t) =>
@@ -699,12 +705,12 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
       );
       return;
     }
-    const mergedSamples = Array.from(new Set([...sampleList, ...samples])).slice(0, 80);
+    const mergedSamples = Array.from(new Set([...sampleList, ...samples])).slice(0, 150);
     setSamplesText(mergedSamples.join('\n'));
     setConversationPairs((prev) => {
       const existingKeys = new Set(prev.map((p) => `${p.incoming}::${p.reply}`));
       const additions = pairs.filter((p) => !existingKeys.has(`${p.incoming}::${p.reply}`));
-      return [...prev, ...additions].slice(0, 200);
+      return [...prev, ...additions].slice(0, 1000);
     });
     setExtractedStats(stats);
     const botNote =
@@ -759,7 +765,7 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
         setConversationPairs((prev) => {
           const existingKeys = new Set(prev.map((p) => `${p.incoming}::${p.reply}`));
           const additions = curated.filter((p) => !existingKeys.has(`${p.incoming}::${p.reply}`));
-          return [...additions, ...prev].slice(0, 200);
+          return [...additions, ...prev].slice(0, 1000);
         });
       }
 
@@ -1064,7 +1070,7 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
                   저장된 나에 대한 장기 기억 ({filteredMemories.length})
                 </h2>
                 <p className="text-xs text-slate-500">
-                  상대방 메시지 맥락과 키워드에 맞는 항목 최대 14건이 답장 시 자동 주입됩니다.
+                  현재 대화와 의미·키워드가 직접 맞닿은 기억만 최대 3건까지 엄격히 주입하며, 무관한 일상 대화엔 0건으로 건너뜁니다.
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -1583,7 +1589,7 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
                 </p>
               </div>
               <span className="font-mono text-xs tabular-nums text-slate-600 shrink-0">
-                {conversationPairs.length} / 200쌍
+                {conversationPairs.length} / 1000쌍
               </span>
             </div>
 
@@ -1627,6 +1633,11 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
                         <span className="font-semibold text-amber-700">나:</span>{' '}
                         {pair.reply.replace(/\n+/g, ' / ')}
                       </div>
+                      {pair.rejectedReply && (
+                        <div className="text-[11px] text-slate-400 line-through truncate">
+                          피할 AI 표현: {pair.rejectedReply.replace(/\n+/g, ' / ')}
+                        </div>
+                      )}
                     </div>
                     <button
                       type="button"
@@ -1650,7 +1661,7 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
                 내가 실제로 보낸 카톡 문장 샘플 (한 줄에 하나씩)
               </label>
               <span className="font-mono text-xs tabular-nums text-slate-500">
-                {sampleList.length} / 80문장
+                {sampleList.length} / 150문장
               </span>
             </div>
             <textarea
@@ -1945,6 +1956,28 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
                         </div>
                       </div>
                     ))}
+
+                    {turn.insights && (
+                      <div className="rounded-lg border border-slate-200/80 bg-white/80 px-2.5 py-1.5 text-[11px] leading-snug text-slate-600">
+                        <span className="font-semibold text-slate-800">뜻:</span>{' '}
+                        {turn.insights.coreMeaning || turn.insights.situationAnalysis}
+                        {turn.insights.candidateCount ? (
+                          <>
+                            {' '}
+                            · <span className="font-semibold text-slate-800">채점:</span>{' '}
+                            {turn.insights.candidateCount}후보 중{' '}
+                            {turn.insights.selectedStyleScore ?? 0}점
+                          </>
+                        ) : null}{' '}
+                        · <span className="font-semibold text-slate-800">기억:</span>{' '}
+                        {turn.insights.usedMemories.length > 0
+                          ? turn.insights.usedMemories.map((m) => m.title).join(', ')
+                          : '0건'}
+                        {turn.insights.usedAntiExamplesCount
+                          ? ` · 반례 ${turn.insights.usedAntiExamplesCount}건`
+                          : ''}
+                      </div>
+                    )}
 
                     {correctingTurnId === turn.id ? (
                       <div className="mt-1 space-y-1.5 rounded-lg border border-slate-200 bg-white p-2.5">

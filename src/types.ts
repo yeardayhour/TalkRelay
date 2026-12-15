@@ -26,6 +26,7 @@ export interface ToneConversationPair {
   id: string;
   incoming: string;
   reply: string;
+  rejectedReply?: string;
   note?: string;
 }
 
@@ -165,6 +166,20 @@ export interface BootstrapPayload {
   uncollected: UncollectedDetection[];
 }
 
+export interface ReplyInsights {
+  situationAnalysis: string;
+  replyIntent: string;
+  coreMeaning?: string;
+  memoryDecision: string;
+  usedMemories: Array<{ id: string; title: string; scope: string }>;
+  matchedPairsCount: number;
+  usedAntiExamplesCount?: number;
+  candidateCount?: number;
+  selectedStyleScore?: number;
+  pipelineMode?: 'two_stage_rerank' | 'single_pass';
+  retrievalMethod: 'semantic' | 'lexical';
+}
+
 export interface IncomingSimulationResult {
   action:
     | 'reply'
@@ -187,6 +202,7 @@ export interface IncomingSimulationResult {
   contextMessages: ChatMessage[];
   modelUsed: string | null;
   latencyMs: number;
+  replyInsights?: ReplyInsights | null;
   webhookRequestExample: Record<string, unknown>;
   webhookResponsePayload: Record<string, unknown>;
 }

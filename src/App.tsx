@@ -173,6 +173,28 @@ export default function App() {
     await loadBootstrap();
   };
 
+  const handleCorrectMessage = async (
+    roomId: string,
+    messageId: string,
+    correctedReply: string,
+    incomingText?: string
+  ): Promise<{ learnedToneName: string | null }> => {
+    const res = await fetch(
+      `api/rooms/${encodeURIComponent(roomId)}/messages/${encodeURIComponent(messageId)}/correct`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ correctedReply, incomingText }),
+      }
+    );
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || '답장 교정 저장에 실패했습니다.');
+    }
+    await loadBootstrap();
+    return { learnedToneName: (data.learnedToneName as string | null) ?? null };
+  };
+
   const handleDeleteRoom = async (roomId: string) => {
     const res = await fetch(`api/rooms/${encodeURIComponent(roomId)}`, {
       method: 'DELETE',
@@ -183,15 +205,20 @@ export default function App() {
     await loadBootstrap();
   };
 
-  const handleApproveQueue = async (id: string, finalReply: string) => {
+  const handleApproveQueue = async (
+    id: string,
+    finalReply: string,
+    learnFromEdit = true
+  ): Promise<{ learnedToneName: string | null }> => {
     const res = await fetch(`api/queue/${encodeURIComponent(id)}/approve`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ finalReply }),
+      body: JSON.stringify({ finalReply, learnFromEdit }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || '승인 처리에 실패했습니다.');
     await loadBootstrap();
+    return { learnedToneName: (data.learnedToneName as string | null) ?? null };
   };
 
   const handleRegenerateQueue = async (id: string, extraInstruction?: string) => {
@@ -434,6 +461,7 @@ export default function App() {
                 onClearMemory={handleClearMemory}
                 onLearnRoomMemory={handleLearnRoomMemory}
                 onDeleteMessage={handleDeleteMessage}
+                onCorrectMessage={handleCorrectMessage}
                 onSaveBridgeSettings={handleSaveBridgeSettings}
                 onSimulated={() => {
                   loadBootstrap();

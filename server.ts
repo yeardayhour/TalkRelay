@@ -22,12 +22,14 @@ import {
   dismissQueueItem,
   findIncomingRoom,
   getBridgeSettings,
+  getDefaultToneProfile,
   getLastOutgoingMessageAt,
   getPersonaMemoryById,
   getQueueItemById,
   getRoomById,
   getRoomByKey,
   getRoomContextMessages,
+  getRoomMessageById,
   getToneProfileById,
   getUncollectedDetectionById,
   insertMessage,
@@ -42,12 +44,14 @@ import {
   listUncollectedDetections,
   markBridgeDispatchQueuedFallback,
   markQueueDispatched,
+  prependToneConversationPair,
   recordUncollectedDetection,
   rotateBridgeToken,
   updateBridgeSettings,
   updatePersonaMemory,
   updateQueueDraft,
   updateRoom,
+  updateRoomMessageContent,
   updateToneProfile,
   upsertPersonaMemories,
   verifyBridgeBearerToken,
@@ -59,6 +63,8 @@ import {
   generateKakaoReply,
   previewToneReply,
   refineToneProfile,
+  warmMemoryEmbeddings,
+  warmToneEmbeddings,
 } from './server/gemini.ts';
 import {
   DEFAULT_TONE_SETTINGS,
@@ -271,6 +277,7 @@ async function processIncomingMessage(params: {
       contextMessages: [] as ChatMessage[],
       modelUsed: null,
       latencyMs: Date.now() - startedAt,
+      replyInsights: null,
     };
   }
 
@@ -300,6 +307,7 @@ async function processIncomingMessage(params: {
         contextMessages: [] as ChatMessage[],
         modelUsed: null,
         latencyMs: Date.now() - startedAt,
+        replyInsights: null,
       };
     }
 
@@ -354,6 +362,7 @@ async function processIncomingMessage(params: {
       contextMessages,
       modelUsed: null,
       latencyMs: Date.now() - startedAt,
+      replyInsights: null,
     };
   }
 
@@ -414,6 +423,7 @@ async function processIncomingMessage(params: {
         contextMessages,
         modelUsed: null,
         latencyMs: Date.now() - startedAt,
+        replyInsights: null,
       };
     }
   }
@@ -511,6 +521,7 @@ async function processIncomingMessage(params: {
       contextMessages,
       modelUsed: aiResult.modelUsed,
       latencyMs: Date.now() - startedAt,
+      replyInsights: aiResult.insights,
     };
   }
 
@@ -550,6 +561,7 @@ async function processIncomingMessage(params: {
     contextMessages,
     modelUsed: aiResult.modelUsed,
     latencyMs: Date.now() - startedAt,
+    replyInsights: aiResult.insights,
   };
 }
 
@@ -843,6 +855,70 @@ async function startServer() {
     res.json({ ok });
   });
 
+  app.post('/api/rooms/:id/messages/:messageId/correct', (req, res) => {
+    const id = sanitizeString(req.params.id, 64);
+    const messageId = sanitizeString(req.params.messageId, 64);
+    const correctedReply = sanitizeString(req.body?.correctedReply, 1000);
+    const incomingTextBody = sanitizeString(req.body?.incomingText, 1000);
+    const room = getRoomById(id);
+    if (!room) {
+      res.status(404).json({ error: '대화방을 찾을 수 없습니다.' });
+      return;
+    }
+    if (!correctedReply) {
+      res.status(400).json({ error: '교정할 답장 내용을 입력해 주세요.' });
+      return;
+    }
+
+    const existingMsg = getRoomMessageById(id, messageId);
+    if (!existingMsg) {
+      res.status(404).json({ error: '수정할 메시지를 찾을 수 없습니다.' });
+      return;
+    }
+
+    const updatedMessage = updateRoomMessageContent(id, messageId, correctedReply);
+    if (!updatedMessage) {
+      res.status(404).json({ error: '수정할 메시지를 찾을 수 없습니다.' });
+      return;
+    }
+
+    let pairedIncoming = incomingTextBody;
+    if (!pairedIncoming) {
+      const msgs = listRoomMessages(id, 60);
+      const idx = msgs.findIndex((m) => m.id === messageId);
+      if (idx > 0) {
+        for (let i = idx - 1; i >= 0; i--) {
+          if (msgs[i].direction === 'incoming') {
+            pairedIncoming = msgs[i].content;
+            break;
+          }
+        }
+      }
+    }
+
+    let learnedToneName: string | null = null;
+    const targetTone =
+      (room.toneProfileId ? getToneProfileById(room.toneProfileId) : null) ||
+      getDefaultToneProfile();
+    if (targetTone && pairedIncoming) {
+      const updatedTone = prependToneConversationPair(targetTone.id, {
+        incoming: pairedIncoming,
+        reply: correctedReply,
+        rejectedReply: existingMsg.content,
+        note: '교정 학습',
+      });
+      if (updatedTone) {
+        learnedToneName = updatedTone.name;
+        void warmToneEmbeddings(updatedTone);
+      }
+    }
+
+    res.json({
+      message: updatedMessage,
+      learnedToneName,
+    });
+  });
+
   // Uncollected detections (when 수집 모드 is OFF)
   app.post('/api/uncollected/:id/collect', (req, res) => {
     const id = sanitizeString(req.params.id, 64);
@@ -1128,8 +1204,30 @@ async function startServer() {
       return;
     }
     const finalReply = sanitizeString(req.body?.finalReply, 1000) || existing.aiDraft;
+    const learnFromEdit = req.body?.learnFromEdit !== false;
     const item = approveQueueItem(id, finalReply);
-    res.json({ item });
+
+    let learnedToneName: string | null = null;
+    if (learnFromEdit && finalReply.trim() !== existing.aiDraft.trim()) {
+      const room = getRoomById(existing.roomId);
+      const targetTone =
+        (room?.toneProfileId ? getToneProfileById(room.toneProfileId) : null) ||
+        getDefaultToneProfile();
+      if (targetTone) {
+        const updatedTone = prependToneConversationPair(targetTone.id, {
+          incoming: existing.incomingText,
+          reply: finalReply.trim(),
+          rejectedReply: existing.aiDraft,
+          note: '승인 수정 학습',
+        });
+        if (updatedTone) {
+          learnedToneName = updatedTone.name;
+          void warmToneEmbeddings(updatedTone);
+        }
+      }
+    }
+
+    res.json({ item, learnedToneName });
   });
 
   app.post('/api/queue/:id/simulate-dispatch', (req, res) => {
@@ -1228,14 +1326,18 @@ async function startServer() {
     if (!Array.isArray(raw)) return [];
     return raw
       .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
-      .map((item, idx) => ({
-        id: sanitizeString(item.id, 64) || `pair_${Date.now()}_${idx}`,
-        incoming: sanitizeString(item.incoming, 500),
-        reply: sanitizeString(item.reply, 500),
-        note: sanitizeString(item.note, 120) || undefined,
-      }))
+      .map((item, idx) => {
+        const rejected = sanitizeString(item.rejectedReply, 500);
+        return {
+          id: sanitizeString(item.id, 64) || `pair_${Date.now()}_${idx}`,
+          incoming: sanitizeString(item.incoming, 500),
+          reply: sanitizeString(item.reply, 500),
+          ...(rejected ? { rejectedReply: rejected } : {}),
+          note: sanitizeString(item.note, 120) || undefined,
+        };
+      })
       .filter((p) => p.incoming.length > 0 && p.reply.length > 0)
-      .slice(0, 200);
+      .slice(0, 1000);
   };
 
   app.get('/api/tones', (_req, res) => {
@@ -1314,7 +1416,7 @@ async function startServer() {
       ? (req.body.sampleMessages as unknown[])
           .map((s) => sanitizeString(s, 300))
           .filter(Boolean)
-          .slice(0, 20)
+          .slice(0, 150)
       : [];
     const conversationPairs = parseConversationPairsInput(req.body?.conversationPairs);
     const settings = parseToneSettingsInput(req.body?.settings);
@@ -1367,7 +1469,7 @@ async function startServer() {
       ? (req.body.sampleMessages as unknown[])
           .map((s) => sanitizeString(s, 300))
           .filter(Boolean)
-          .slice(0, 80)
+          .slice(0, 150)
       : [];
     const conversationPairs = parseConversationPairsInput(req.body?.conversationPairs);
     const settings = parseToneSettingsInput(req.body?.settings);
@@ -1390,6 +1492,7 @@ async function startServer() {
       settings,
       isDefault,
     });
+    void warmToneEmbeddings(tone);
 
     res.status(201).json({ tone });
   });
@@ -1433,7 +1536,7 @@ async function startServer() {
       patch.sampleMessages = (req.body.sampleMessages as unknown[])
         .map((s) => sanitizeString(s, 300))
         .filter(Boolean)
-        .slice(0, 80);
+        .slice(0, 150);
     }
     if (Array.isArray(req.body?.conversationPairs)) {
       patch.conversationPairs = parseConversationPairsInput(req.body.conversationPairs);
@@ -1443,6 +1546,9 @@ async function startServer() {
     }
 
     const updated = updateToneProfile(id, patch);
+    if (updated) {
+      void warmToneEmbeddings(updated);
+    }
     res.json({ tone: updated });
   });
 
@@ -1504,6 +1610,7 @@ async function startServer() {
       keywords,
       source: 'manual',
     });
+    void warmMemoryEmbeddings([memory]);
     res.status(201).json({ memory });
   });
 
@@ -1528,6 +1635,9 @@ async function startServer() {
       patch.keywords = sanitizeKeywords(req.body.keywords);
     }
     const memory = updatePersonaMemory(id, patch);
+    if (memory) {
+      void warmMemoryEmbeddings([memory]);
+    }
     res.json({ memory });
   });
 
@@ -1596,6 +1706,8 @@ async function startServer() {
         })
       );
 
+      void warmMemoryEmbeddings(savedResult.memories);
+
       res.json({
         inserted: savedResult.inserted,
         updated: savedResult.updated,
@@ -1637,6 +1749,7 @@ async function startServer() {
           source: 'chat_learned',
         }))
       );
+      void warmMemoryEmbeddings(saved.memories);
       res.json({
         inserted: saved.inserted,
         updated: saved.updated,
