@@ -210,16 +210,29 @@ class ApprovalActionReceiver : BroadcastReceiver() {
                             val toSend = if (bubbles.isEmpty()) listOf(item.aiDraft) else bubbles
                             val intervalMs = (room?.bubbleIntervalMs ?: 1200).toLong().coerceIn(300L, 5000L)
 
+                            val expectedGroup = room?.let { it.roomType == "group" }
                             var anySent = false
                             for ((idx, line) in toSend.withIndex()) {
                                 if (idx > 0) delay(intervalMs)
-                                val sent = RemoteInputCache.sendReplyByKeys(
-                                    appContext,
-                                    line,
-                                    item.channelKey,
-                                    item.roomId,
-                                    item.roomKey
+                                var sent = RemoteInputCache.sendReplyByTarget(
+                                    context = appContext,
+                                    replyText = line,
+                                    channelKeys = listOf(item.channelKey, room?.channelKey),
+                                    roomIds = listOf(item.roomId),
+                                    roomNames = listOf(item.roomKey, item.roomDisplayName),
+                                    expectedIsGroupChat = expectedGroup
                                 )
+                                if (!sent) {
+                                    KakaoNotificationListener.refreshCacheIfAlive()
+                                    sent = RemoteInputCache.sendReplyByTarget(
+                                        context = appContext,
+                                        replyText = line,
+                                        channelKeys = listOf(item.channelKey, room?.channelKey),
+                                        roomIds = listOf(item.roomId),
+                                        roomNames = listOf(item.roomKey, item.roomDisplayName),
+                                        expectedIsGroupChat = expectedGroup
+                                    )
+                                }
                                 if (sent) {
                                     anySent = true
                                     store.addMessage(item.roomId, "나 (승인됨)", "outgoing", line)

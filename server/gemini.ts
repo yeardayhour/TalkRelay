@@ -83,6 +83,8 @@ const HARSH_PROFANITY_FOR_MILD = [
   /새기/,
 ];
 
+let cachedAiClient: { apiKey: string; client: GoogleGenAI } | null = null;
+
 function getAiClient(): GoogleGenAI {
   const apiKey = (process.env.GEMINI_API_KEY ?? '').trim();
   if (!apiKey) {
@@ -93,7 +95,11 @@ function getAiClient(): GoogleGenAI {
     throw err;
   }
 
-  return new GoogleGenAI({
+  if (cachedAiClient && cachedAiClient.apiKey === apiKey) {
+    return cachedAiClient.client;
+  }
+
+  const client = new GoogleGenAI({
     apiKey,
     httpOptions: {
       timeout: 20000,
@@ -102,14 +108,19 @@ function getAiClient(): GoogleGenAI {
       },
     },
   });
+  cachedAiClient = { apiKey, client };
+  return client;
 }
 
 function isTransientHighDemandError(err: unknown): boolean {
+  const name = (err as { name?: string } | null)?.name ?? '';
   const msg = err instanceof Error ? err.message : String(err ?? '');
   const status =
     (err as { status?: number; statusCode?: number } | null)?.status ??
     (err as { statusCode?: number } | null)?.statusCode;
   return (
+    name === 'TimeoutError' ||
+    name === 'AbortError' ||
     status === 502 ||
     status === 503 ||
     status === 504 ||
@@ -132,14 +143,39 @@ async function generateWithModelFallback(
   params: {
     contents: string;
     config: Record<string, unknown>;
+    primaryTimeoutMs?: number;
+    fallbackTimeoutMs?: number;
+    preferFastModel?: boolean;
   }
 ): Promise<{ text: string; modelUsed: string }> {
+  const primaryTimeoutMs = params.primaryTimeoutMs ?? 7500;
+  const fallbackTimeoutMs = params.fallbackTimeoutMs ?? 8500;
+
+  if (params.preferFastModel) {
+    try {
+      const fastResponse = await ai.models.generateContent({
+        model: FALLBACK_MODEL_NAME,
+        contents: params.contents,
+        config: {
+          ...params.config,
+          abortSignal: AbortSignal.timeout(Math.min(6500, fallbackTimeoutMs)),
+        },
+      });
+      return { text: (fastResponse.text ?? '').trim(), modelUsed: FALLBACK_MODEL_NAME };
+    } catch (err) {
+      if (!isTransientHighDemandError(err)) {
+        throw err;
+      }
+    }
+  }
+
   try {
     const response = await ai.models.generateContent({
       model: MODEL_NAME,
       contents: params.contents,
       config: {
         ...params.config,
+        abortSignal: AbortSignal.timeout(primaryTimeoutMs),
         thinkingConfig: {
           thinkingLevel: ThinkingLevel.LOW,
         },
@@ -153,7 +189,10 @@ async function generateWithModelFallback(
     const fallbackResponse = await ai.models.generateContent({
       model: FALLBACK_MODEL_NAME,
       contents: params.contents,
-      config: params.config,
+      config: {
+        ...params.config,
+        abortSignal: AbortSignal.timeout(fallbackTimeoutMs),
+      },
     });
     return {
       text: (fallbackResponse.text ?? '').trim(),
@@ -446,38 +485,74 @@ function selectRelevantMemories(
   incomingText: string,
   contextMessages: ChatMessage[],
   incomingSender = '',
-  maxItems = 14
+  roomLabel = '',
+  maxItems = 12
 ): PersonaMemory[] {
-  const candidates = memories.filter(
-    (m) => m.scope === 'global' || (roomId && m.scope === roomId)
-  );
-  if (candidates.length === 0) return [];
+  const roomScoped = roomId ? memories.filter((m) => m.scope === roomId) : [];
+  const globalScoped = memories.filter((m) => m.scope === 'global');
+  if (roomScoped.length === 0 && globalScoped.length === 0) return [];
 
   const recentText = contextMessages
     .slice(-4)
     .map((m) => `${m.senderName} ${m.content}`)
     .join(' ');
-  const haystack = `${incomingSender} ${incomingText} ${recentText}`.toLowerCase();
+  const haystack = `${roomLabel} ${incomingSender} ${incomingText} ${recentText}`.toLowerCase();
 
-  const scored = candidates.map((m) => {
-    let score = 0;
-    if (roomId && m.scope === roomId) score += 3.5;
-    if (m.category === 'identity') score += 1.5;
-    if (m.category === 'life_event') score += 1.2;
-    if (m.category === 'preference') score += 0.8;
-
+  const computeMatchScore = (m: PersonaMemory) => {
+    let keywordHits = 0;
     for (const kw of m.keywords) {
       const clean = kw.trim().toLowerCase();
       if (clean && haystack.includes(clean)) {
-        score += 5;
+        keywordHits++;
       }
     }
-    score += jaccardSimilarity(haystack, `${m.title} ${m.fact}`) * 8;
-    return { memory: m, score };
-  });
+    const sim = jaccardSimilarity(haystack, `${m.title} ${m.fact}`);
+    return { keywordHits, sim, relevance: keywordHits * 5 + sim * 8 };
+  };
 
-  scored.sort((a, b) => b.score - a.score);
-  return scored.slice(0, maxItems).map((s) => s.memory);
+  // Room-scoped memories belong strictly to this conversation room
+  const pickedRoom = roomScoped
+    .map((m) => ({
+      memory: m,
+      score: 10 + computeMatchScore(m).relevance,
+    }))
+    .sort((a, b) => b.score - a.score)
+    .slice(0, Math.min(8, maxItems))
+    .map((s) => s.memory);
+
+  const remainingSlots = Math.max(0, maxItems - pickedRoom.length);
+  if (remainingSlots === 0 || globalScoped.length === 0) {
+    return pickedRoom;
+  }
+
+  // Global memories: only inject non-identity memories (especially relationship / life_event)
+  // when there is real contextual relevance to avoid leaking other rooms' facts.
+  const pickedGlobal: Array<{ memory: PersonaMemory; score: number }> = [];
+  let baselineIdentityCount = 0;
+
+  const globalScored = globalScoped
+    .map((m) => {
+      const match = computeMatchScore(m);
+      return { memory: m, match };
+    })
+    .sort((a, b) => b.match.relevance - a.match.relevance);
+
+  for (const entry of globalScored) {
+    if (pickedGlobal.length >= remainingSlots) break;
+    const { memory, match } = entry;
+    const hasContextRelevance = match.keywordHits > 0 || match.sim >= 0.08;
+
+    if (memory.category === 'identity') {
+      if (hasContextRelevance || baselineIdentityCount < 4) {
+        if (!hasContextRelevance) baselineIdentityCount++;
+        pickedGlobal.push({ memory, score: match.relevance + (hasContextRelevance ? 2 : 0.5) });
+      }
+    } else if (hasContextRelevance) {
+      pickedGlobal.push({ memory, score: match.relevance });
+    }
+  }
+
+  return [...pickedRoom, ...pickedGlobal.map((g) => g.memory)];
 }
 
 function buildMemorySection(
@@ -485,7 +560,8 @@ function buildMemorySection(
   roomId: string | undefined,
   incomingText: string,
   contextMessages: ChatMessage[],
-  incomingSender = ''
+  incomingSender = '',
+  roomLabel = ''
 ): string {
   if (!memories || memories.length === 0) return '';
   const picked = selectRelevantMemories(
@@ -494,20 +570,35 @@ function buildMemorySection(
     incomingText,
     contextMessages,
     incomingSender,
-    14
+    roomLabel,
+    12
   );
   if (picked.length === 0) return '';
 
-  const lines = picked.map((m) => {
-    const cat = MEMORY_CATEGORY_LABELS[m.category] ?? '기억';
-    const scopeTag = m.scope !== 'global' ? ' · 이 방 전용' : '';
-    return `- [${cat}${scopeTag}] ${m.title}: ${m.fact}`;
-  });
+  const roomMemories = picked.filter((m) => roomId && m.scope === roomId);
+  const globalMemories = picked.filter((m) => m.scope === 'global');
+
+  const blocks: string[] = [];
+  if (roomMemories.length > 0) {
+    blocks.push(
+      `[이 대화방 전용 장기 기억 (${roomMemories.length}건)]\n` +
+        roomMemories
+          .map((m) => `- [${MEMORY_CATEGORY_LABELS[m.category] ?? '기억'}] ${m.title}: ${m.fact}`)
+          .join('\n')
+    );
+  }
+  if (globalMemories.length > 0) {
+    blocks.push(
+      `[내 기본 프로필·관심사 (${globalMemories.length}건)]\n` +
+        globalMemories
+          .map((m) => `- [${MEMORY_CATEGORY_LABELS[m.category] ?? '기억'}] ${m.title}: ${m.fact}`)
+          .join('\n')
+    );
+  }
 
   return (
-    `[나에 대한 장기 기억 (실제 내 프로필·취향·주변 관계 · ${picked.length}건)]\n` +
-    `${lines.join('\n')}\n` +
-    `(위 내용은 실제 '나'의 정보입니다. 상대가 관련 화제·근황·취미·인물을 언급하면 위 사실을 자연스럽게 아는 척하며 답장하되, 맥락과 무관한 사실까지 억지로 나열하지 마세요.)`
+    `${blocks.join('\n\n')}\n` +
+    `(위 정보는 참고용 사실입니다. 현재 대화 맥락과 직접 관련된 항목만 자연스럽게 반영하고, 다른 대화방·다른 사람과 관련된 사실을 현재 방에 섞거나 무관한 기억을 억지로 꺼내지 마세요.)`
   );
 }
 
@@ -608,7 +699,8 @@ export async function generateKakaoReply(params: {
     params.room.id,
     params.incomingText,
     params.contextMessages,
-    params.incomingSender
+    params.incomingSender,
+    `${params.room.displayName} ${params.room.roomKey}`
   );
   const moderationSection = buildToneModerationRules(toneSettings, recentOutgoingTurns);
 
@@ -704,6 +796,8 @@ export async function generateKakaoReply(params: {
       config: {
         systemInstruction: buildSystemInstruction(issue),
       },
+      preferFastModel: true,
+      fallbackTimeoutMs: 6500,
     });
     if (retryAttempt.text) {
       const retriedBubbles = parseReplyBubbles(
@@ -776,6 +870,8 @@ export async function analyzeToneSamples(params: {
 
   const { text: rawJsonText, modelUsed } = await generateWithModelFallback(ai, {
     contents: prompt,
+    primaryTimeoutMs: 14000,
+    fallbackTimeoutMs: 15000,
     config: {
       systemInstruction:
         '당신은 한국어 메신저 말투(어투, 종결어미, ㅋㅋ/ㅎㅎ 빈도, 띄어쓰기, 구어체, 호칭 습관)를 정밀 분석해 과장이나 반복 도배 없이 자연스러운 스타일 복제 지침을 생성하는 전문가입니다.',
@@ -902,6 +998,8 @@ export async function refineToneProfile(params: {
 
   const { text: rawJsonText, modelUsed } = await generateWithModelFallback(ai, {
     contents: prompt,
+    primaryTimeoutMs: 14000,
+    fallbackTimeoutMs: 15000,
     config: {
       systemInstruction:
         '당신은 카톡 말투 AI 페르소나를 튜닝하는 프롬프트 엔지니어이자 데이터 큐레이터입니다. AI 모델이 욕설이나 특정 이모티콘("ㄱ-")에 과적합되어 같은 말만 반복하는 문제를 해결하고, 자연스럽고 다양한 대화 예시(Few-Shot 쌍)를 생성합니다.',
@@ -1065,6 +1163,8 @@ export async function previewToneReply(params: {
       config: {
         systemInstruction: buildSys(issue),
       },
+      preferFastModel: true,
+      fallbackTimeoutMs: 6500,
     });
     if (retryAttempt.text) {
       const retried = parseReplyBubbles(
@@ -1138,6 +1238,8 @@ export async function extractSelfMemoryFromKakao(params: {
 
   const { text: rawJson, modelUsed } = await generateWithModelFallback(ai, {
     contents: prompt,
+    primaryTimeoutMs: 16000,
+    fallbackTimeoutMs: 18000,
     config: {
       systemInstruction:
         '당신은 한국어 메신저 로그에서 화자의 정체성·취미·인간관계·취향을 사실 기반으로 구조화하고, 과적합 없는 자연스러운 말투 복제 지침과 Few-Shot 예시를 추출하는 전문가입니다.',
@@ -1284,16 +1386,20 @@ export async function consolidateChatMemories(params: {
     `[기존 장기 기억]\n${existingBlock}`,
     `[최근 대화 내역 (${recent.length}건)]\n${transcript}`,
     '',
-    '위 대화에서 앞으로도 오래 기억해 두면 좋은 새로운 사실(나에 대한 정보/취향/근황, 또는 이 방 상대방과의 약속/관계/특징)만 최대 6건까지 뽑아 주세요. 단순 인사나 일회성 잡담, 이미 [기존 장기 기억]에 있는 내용은 제외하세요. 전역적인 내 정보는 scope="global", 이 방/상대방 관련 정보는 scope="' +
+    '위 대화에서 앞으로도 오래 기억해 두면 좋은 새로운 사실(나에 대한 정보/취향/근황, 또는 이 방 상대방과의 약속/관계/특징)만 최대 6건까지 뽑아 주세요. 단순 인사나 일회성 잡담, 이미 [기존 장기 기억]에 있는 내용은 제외하세요.\n' +
+      '- 다른 방에 섞이면 안 되는 이 방 상대방·참여자·약속·관계·근황 정보는 반드시 scope="' +
       params.room.id +
-      '"로 지정하세요.',
+      '"로 지정하세요.\n' +
+      '- 모든 방에서 공통으로 사실인 본인(나)의 기본 정보·취미·취향만 scope="global"로 지정하세요.',
   ].join('\n\n');
 
   const { text: rawJson, modelUsed } = await generateWithModelFallback(ai, {
     contents: prompt,
+    primaryTimeoutMs: 12000,
+    fallbackTimeoutMs: 13000,
     config: {
       systemInstruction:
-        '당신은 메신저 대화에서 일회성 수다를 걸러내고 장기 기억으로 저장할 가치가 있는 사용자 정보·약속·관계 사실만 추출하는 메모리 관리자입니다.',
+        '당신은 메신저 대화에서 일회성 수다를 걸러내고 장기 기억으로 저장할 가치가 있는 사용자 정보·약속·관계 사실만 추출하는 메모리 관리자입니다. 특정 방 인물/약속 기억이 다른 방(global)으로 새지 않도록 scope를 엄격히 분리하세요.',
       responseMimeType: 'application/json',
       responseSchema: {
         type: Type.OBJECT,
@@ -1347,21 +1453,51 @@ export async function consolidateChatMemories(params: {
     'preference',
     'life_event',
   ]);
+  const selfGlobalCats = new Set<MemoryCategory>([
+    'identity',
+    'hobby_game',
+    'interest',
+    'preference',
+  ]);
+  const roomMarkers = Array.from(
+    new Set(
+      [
+        params.room.displayName,
+        params.room.roomKey,
+        ...recent
+          .filter((m) => m.direction === 'incoming')
+          .map((m) => m.senderName),
+      ]
+        .map((s) => s.trim().toLowerCase())
+        .filter((s) => s.length >= 2)
+    )
+  );
 
   const newMemories = (parsed.newMemories ?? [])
     .filter((m) => m.title?.trim() && m.fact?.trim())
     .slice(0, 6)
-    .map((m) => ({
-      category: validCats.has(m.category as MemoryCategory)
+    .map((m) => {
+      const category = validCats.has(m.category as MemoryCategory)
         ? (m.category as MemoryCategory)
-        : 'life_event',
-      scope: m.scope === params.room.id ? params.room.id : 'global',
-      title: m.title!.trim(),
-      fact: m.fact!.trim(),
-      keywords: Array.isArray(m.keywords)
-        ? m.keywords.map((k) => String(k).trim()).filter(Boolean).slice(0, 5)
-        : [],
-    }));
+        : 'life_event';
+      const title = m.title!.trim();
+      const fact = m.fact!.trim();
+      const textLower = `${title} ${fact}`.toLowerCase();
+      const mentionsRoomParticipant = roomMarkers.some((marker) => textLower.includes(marker));
+      const canBeGlobal =
+        m.scope === 'global' &&
+        selfGlobalCats.has(category) &&
+        !mentionsRoomParticipant;
+      return {
+        category,
+        scope: canBeGlobal ? 'global' : params.room.id,
+        title,
+        fact,
+        keywords: Array.isArray(m.keywords)
+          ? m.keywords.map((k) => String(k).trim()).filter(Boolean).slice(0, 5)
+          : [],
+      };
+    });
 
   return { newMemories, modelUsed };
 }

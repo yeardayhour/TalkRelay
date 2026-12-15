@@ -137,6 +137,26 @@ db.exec(`
 
   CREATE INDEX IF NOT EXISTS idx_persona_memories_scope
     ON persona_memories(scope, updated_at DESC);
+
+  CREATE TABLE IF NOT EXISTS bridge_dispatches (
+    id TEXT PRIMARY KEY,
+    room_id TEXT NOT NULL,
+    room_key TEXT NOT NULL,
+    incoming_message_id TEXT NOT NULL,
+    outgoing_message_ids_json TEXT NOT NULL,
+    reply_bubbles_json TEXT NOT NULL,
+    bubble_interval_ms INTEGER NOT NULL DEFAULT 1200,
+    keep_notif_record INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'in_flight',
+    available_at TEXT NOT NULL,
+    error_reason TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_bridge_dispatches_status_avail
+    ON bridge_dispatches(status, available_at);
 `);
 
 function ensureColumn(tableName: string, columnName: string, definition: string): void {
@@ -155,6 +175,9 @@ ensureColumn('rooms', 'split_reply_enabled', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('rooms', 'bubble_interval_ms', 'INTEGER NOT NULL DEFAULT 1200');
 ensureColumn('rooms', 'keep_notif_record', 'INTEGER NOT NULL DEFAULT 1');
 ensureColumn('rooms', 'trigger_keywords_json', "TEXT NOT NULL DEFAULT '[]'");
+ensureColumn('rooms', 'channel_key', 'TEXT');
+ensureColumn('reply_queue', 'channel_key', 'TEXT');
+ensureColumn('bridge_dispatches', 'channel_key', 'TEXT');
 
 ensureColumn('bridge_settings', 'default_tone_profile_id', 'TEXT');
 ensureColumn('bridge_settings', 'collect_unknown_rooms', 'INTEGER NOT NULL DEFAULT 1');
@@ -374,6 +397,7 @@ interface RoomRow {
   bubble_interval_ms: number;
   keep_notif_record: number;
   trigger_keywords_json: string;
+  channel_key?: string | null;
   is_active: number;
   created_at: string;
   updated_at: string;
@@ -413,6 +437,7 @@ function mapRoom(row: RoomRow): Room {
     bubbleIntervalMs: row.bubble_interval_ms ?? 1200,
     keepNotifRecord: (row.keep_notif_record ?? 1) === 1,
     triggerKeywords: parseKeywordsJson(row.trigger_keywords_json),
+    channelKey: row.channel_key ?? null,
     isActive: row.is_active === 1,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -550,6 +575,7 @@ interface QueueRow {
   room_id: string;
   room_key: string;
   room_display_name: string;
+  channel_key?: string | null;
   incoming_message_id: string;
   sender_name: string;
   incoming_text: string;
@@ -567,6 +593,7 @@ function mapQueue(row: QueueRow): QueueItem {
     roomId: row.room_id,
     roomKey: row.room_key,
     roomDisplayName: row.room_display_name,
+    channelKey: row.channel_key ?? null,
     incomingMessageId: row.incoming_message_id,
     senderName: row.sender_name,
     incomingText: row.incoming_text,
@@ -613,6 +640,68 @@ export function getRoomByKey(roomKey: string): Room | null {
   return row ? mapRoom(row) : null;
 }
 
+export function getRoomByChannelKey(channelKey: string): Room | null {
+  const clean = channelKey.trim();
+  if (!clean) return null;
+  const row = db
+    .prepare('SELECT * FROM rooms WHERE channel_key = ? LIMIT 1')
+    .get(clean) as unknown as RoomRow | undefined;
+  return row ? mapRoom(row) : null;
+}
+
+export function findIncomingRoom(params: {
+  roomKey: string;
+  channelKey?: string | null;
+  isGroupChat: boolean;
+}): { room: Room | null; resolvedRoomKey: string } {
+  const cleanChannel = params.channelKey?.trim() || null;
+  const cleanRoomKey = params.roomKey.trim();
+
+  if (cleanChannel) {
+    const byChannel = getRoomByChannelKey(cleanChannel);
+    if (byChannel) {
+      if (params.isGroupChat && byChannel.roomType !== 'group') {
+        return {
+          room: updateRoom(byChannel.id, { roomType: 'group' }) ?? byChannel,
+          resolvedRoomKey: byChannel.roomKey,
+        };
+      }
+      return { room: byChannel, resolvedRoomKey: byChannel.roomKey };
+    }
+  }
+
+  const byKey = getRoomByKey(cleanRoomKey);
+  if (byKey) {
+    const hasChannelConflict =
+      Boolean(cleanChannel) && Boolean(byKey.channelKey) && byKey.channelKey !== cleanChannel;
+    const expectedType: RoomType = params.isGroupChat ? 'group' : 'direct';
+    const hasTypeConflict =
+      Boolean(cleanChannel) && byKey.roomType !== expectedType;
+
+    if (!hasChannelConflict && !hasTypeConflict) {
+      if (cleanChannel && !byKey.channelKey) {
+        return {
+          room: updateRoom(byKey.id, { channelKey: cleanChannel }) ?? byKey,
+          resolvedRoomKey: byKey.roomKey,
+        };
+      }
+      return { room: byKey, resolvedRoomKey: byKey.roomKey };
+    }
+
+    // Disambiguate colliding roomKey when channelKey or roomType differs
+    const suffix = cleanChannel
+      ? cleanChannel.split(':').pop()?.slice(-6) || crypto.randomUUID().slice(0, 4)
+      : crypto.randomUUID().slice(0, 4);
+    const typeTag = params.isGroupChat ? '단톡' : '별도방';
+    return {
+      room: null,
+      resolvedRoomKey: `${cleanRoomKey} (${typeTag}·${suffix})`.slice(0, 80),
+    };
+  }
+
+  return { room: null, resolvedRoomKey: cleanRoomKey };
+}
+
 export function createRoom(input: {
   roomKey: string;
   displayName: string;
@@ -629,19 +718,21 @@ export function createRoom(input: {
   bubbleIntervalMs?: number;
   keepNotifRecord?: boolean;
   triggerKeywords?: string[];
+  channelKey?: string | null;
 }): Room {
   const id = `room_${crypto.randomUUID().slice(0, 8)}`;
   const now = nowIso();
   const minDelay = input.replyDelayMinSeconds ?? 2;
   const maxDelay = Math.max(minDelay, input.replyDelayMaxSeconds ?? 5);
+  const cleanChannel = input.channelKey?.trim() || null;
   db.prepare(
     `INSERT INTO rooms (
       id, room_key, display_name, room_type, reply_mode, relationship_preset,
       persona_prompt, tone_profile_id, context_window, cooldown_seconds,
       reply_delay_min_seconds, reply_delay_max_seconds,
       split_reply_enabled, bubble_interval_ms, keep_notif_record, trigger_keywords_json,
-      is_active, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+      channel_key, is_active, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
   ).run(
     id,
     input.roomKey,
@@ -659,6 +750,7 @@ export function createRoom(input: {
     input.bubbleIntervalMs ?? 1200,
     (input.keepNotifRecord ?? true) ? 1 : 0,
     JSON.stringify(input.triggerKeywords ?? []),
+    cleanChannel,
     now,
     now
   );
@@ -683,6 +775,7 @@ export function updateRoom(
     bubbleIntervalMs: number;
     keepNotifRecord: boolean;
     triggerKeywords: string[];
+    channelKey: string | null;
     isActive: boolean;
   }>
 ): Room | null {
@@ -708,6 +801,7 @@ export function updateRoom(
     bubbleIntervalMs: patch.bubbleIntervalMs ?? existing.bubbleIntervalMs,
     keepNotifRecord: patch.keepNotifRecord ?? existing.keepNotifRecord,
     triggerKeywords: patch.triggerKeywords ?? existing.triggerKeywords,
+    channelKey: patch.channelKey !== undefined ? (patch.channelKey?.trim() || null) : (existing.channelKey ?? null),
     isActive: patch.isActive ?? existing.isActive,
   };
 
@@ -717,7 +811,7 @@ export function updateRoom(
          relationship_preset = ?, persona_prompt = ?, tone_profile_id = ?, context_window = ?,
          cooldown_seconds = ?, reply_delay_min_seconds = ?, reply_delay_max_seconds = ?,
          split_reply_enabled = ?, bubble_interval_ms = ?, keep_notif_record = ?,
-         trigger_keywords_json = ?, is_active = ?, updated_at = ?
+         trigger_keywords_json = ?, channel_key = ?, is_active = ?, updated_at = ?
      WHERE id = ?`
   ).run(
     next.roomKey,
@@ -735,6 +829,7 @@ export function updateRoom(
     next.bubbleIntervalMs,
     next.keepNotifRecord ? 1 : 0,
     JSON.stringify(next.triggerKeywords),
+    next.channelKey,
     next.isActive ? 1 : 0,
     nowIso(),
     id
@@ -751,7 +846,7 @@ export function getRoomContextMessages(roomId: string, limit: number): ChatMessa
   const rows = db
     .prepare(
       `SELECT * FROM messages
-       WHERE room_id = ? AND status != 'dismissed'
+       WHERE room_id = ? AND status NOT IN ('dismissed', 'dispatch_failed')
        ORDER BY created_at DESC
        LIMIT ?`
     )
@@ -776,6 +871,7 @@ export function listRoomMessages(roomId: string, limit = 250): ChatMessage[] {
 export function clearRoomMessages(roomId: string): number {
   const result = db.prepare('DELETE FROM messages WHERE room_id = ?').run(roomId);
   db.prepare('DELETE FROM reply_queue WHERE room_id = ?').run(roomId);
+  db.prepare('DELETE FROM bridge_dispatches WHERE room_id = ?').run(roomId);
   return Number(result.changes);
 }
 
@@ -821,7 +917,7 @@ export function getLastOutgoingMessageAt(roomId: string): number | null {
   const row = db
     .prepare(
       `SELECT created_at FROM messages
-       WHERE room_id = ? AND direction = 'outgoing'
+       WHERE room_id = ? AND direction = 'outgoing' AND status NOT IN ('dismissed', 'dispatch_failed')
        ORDER BY created_at DESC LIMIT 1`
     )
     .get(roomId) as { created_at: string } | undefined;
@@ -875,6 +971,7 @@ export function createQueueItem(input: {
   roomId: string;
   roomKey: string;
   roomDisplayName: string;
+  channelKey?: string | null;
   incomingMessageId: string;
   senderName: string;
   incomingText: string;
@@ -882,16 +979,18 @@ export function createQueueItem(input: {
 }): QueueItem {
   const id = `q_${crypto.randomUUID().slice(0, 10)}`;
   const now = nowIso();
+  const cleanChannel = input.channelKey?.trim() || null;
   db.prepare(
     `INSERT INTO reply_queue (
-      id, room_id, room_key, room_display_name, incoming_message_id, sender_name,
+      id, room_id, room_key, room_display_name, channel_key, incoming_message_id, sender_name,
       incoming_text, ai_draft, final_reply, status, created_at, updated_at, dispatched_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, NULL)`
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, NULL)`
   ).run(
     id,
     input.roomId,
     input.roomKey,
     input.roomDisplayName,
+    cleanChannel,
     input.incomingMessageId,
     input.senderName,
     input.incomingText,
@@ -919,7 +1018,7 @@ export function approveQueueItem(id: string, finalReply: string): QueueItem | nu
     `UPDATE reply_queue SET final_reply = ?, status = 'approved_queued', updated_at = ? WHERE id = ?`
   ).run(finalReply, now, id);
 
-  db.prepare(`UPDATE messages SET status = 'approved_sent' WHERE id = ?`).run(
+  db.prepare(`UPDATE messages SET status = 'pending_dispatch' WHERE id = ?`).run(
     item.incomingMessageId
   );
 
@@ -934,7 +1033,7 @@ export function approveQueueItem(id: string, finalReply: string): QueueItem | nu
       senderName: '나 (승인됨)',
       direction: 'outgoing',
       content: line,
-      status: 'approved_sent',
+      status: 'pending_dispatch',
       source: 'dashboard',
       offsetMs: idx * 20,
     });
@@ -943,14 +1042,204 @@ export function approveQueueItem(id: string, finalReply: string): QueueItem | nu
   return getQueueItemById(id);
 }
 
-export function markQueueDispatched(id: string): QueueItem | null {
+export function markQueueDispatched(
+  id: string,
+  sentCount = 1,
+  _errorReason?: string
+): QueueItem | null {
   const item = getQueueItemById(id);
   if (!item) return null;
   const now = nowIso();
-  db.prepare(
-    `UPDATE reply_queue SET status = 'dispatched', dispatched_at = ?, updated_at = ? WHERE id = ?`
-  ).run(now, now, id);
+  if (sentCount > 0) {
+    db.prepare(
+      `UPDATE reply_queue SET status = 'dispatched', dispatched_at = ?, updated_at = ? WHERE id = ?`
+    ).run(now, now, id);
+    db.prepare(`UPDATE messages SET status = 'approved_sent' WHERE id = ?`).run(
+      item.incomingMessageId
+    );
+    db.prepare(
+      `UPDATE messages SET status = 'approved_sent'
+       WHERE room_id = ? AND direction = 'outgoing' AND status = 'pending_dispatch' AND created_at >= ?`
+    ).run(item.roomId, item.updatedAt);
+  } else {
+    db.prepare(
+      `UPDATE reply_queue SET status = 'dismissed', updated_at = ? WHERE id = ?`
+    ).run(now, id);
+    db.prepare(`UPDATE messages SET status = 'dispatch_failed' WHERE id = ?`).run(
+      item.incomingMessageId
+    );
+    db.prepare(
+      `UPDATE messages SET status = 'dispatch_failed'
+       WHERE room_id = ? AND direction = 'outgoing' AND status = 'pending_dispatch' AND created_at >= ?`
+    ).run(item.roomId, item.updatedAt);
+  }
   return getQueueItemById(id);
+}
+
+export interface BridgeDispatchRecord {
+  id: string;
+  roomId: string;
+  roomKey: string;
+  channelKey: string | null;
+  incomingMessageId: string;
+  outgoingMessageIds: string[];
+  replyBubbles: string[];
+  bubbleIntervalMs: number;
+  keepNotifRecord: boolean;
+  status: 'in_flight' | 'queued_fallback' | 'dispatched' | 'failed';
+  availableAt: string;
+  errorReason: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface BridgeDispatchRow {
+  id: string;
+  room_id: string;
+  room_key: string;
+  channel_key?: string | null;
+  incoming_message_id: string;
+  outgoing_message_ids_json: string;
+  reply_bubbles_json: string;
+  bubble_interval_ms: number;
+  keep_notif_record: number;
+  status: string;
+  available_at: string;
+  error_reason: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+function mapBridgeDispatch(row: BridgeDispatchRow): BridgeDispatchRecord {
+  return {
+    id: row.id,
+    roomId: row.room_id,
+    roomKey: row.room_key,
+    channelKey: row.channel_key ?? null,
+    incomingMessageId: row.incoming_message_id,
+    outgoingMessageIds: parseKeywordsJson(row.outgoing_message_ids_json),
+    replyBubbles: parseKeywordsJson(row.reply_bubbles_json),
+    bubbleIntervalMs: row.bubble_interval_ms ?? 1200,
+    keepNotifRecord: (row.keep_notif_record ?? 1) === 1,
+    status: (row.status as BridgeDispatchRecord['status']) ?? 'in_flight',
+    availableAt: row.available_at,
+    errorReason: row.error_reason ?? null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function createBridgeDispatch(input: {
+  roomId: string;
+  roomKey: string;
+  channelKey?: string | null;
+  incomingMessageId: string;
+  outgoingMessageIds: string[];
+  replyBubbles: string[];
+  bubbleIntervalMs: number;
+  keepNotifRecord: boolean;
+  status?: 'in_flight' | 'queued_fallback';
+  availableDelayMs?: number;
+}): BridgeDispatchRecord {
+  const id = `dsp_${crypto.randomUUID().slice(0, 10)}`;
+  const now = nowIso();
+  const availableAt = nowIso(Math.max(0, input.availableDelayMs ?? 0));
+  const status = input.status ?? 'in_flight';
+  const cleanChannel = input.channelKey?.trim() || null;
+  db.prepare(
+    `INSERT INTO bridge_dispatches (
+      id, room_id, room_key, channel_key, incoming_message_id, outgoing_message_ids_json,
+      reply_bubbles_json, bubble_interval_ms, keep_notif_record, status,
+      available_at, error_reason, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`
+  ).run(
+    id,
+    input.roomId,
+    input.roomKey,
+    cleanChannel,
+    input.incomingMessageId,
+    JSON.stringify(input.outgoingMessageIds),
+    JSON.stringify(input.replyBubbles),
+    input.bubbleIntervalMs,
+    input.keepNotifRecord ? 1 : 0,
+    status,
+    availableAt,
+    now,
+    now
+  );
+  const row = db
+    .prepare('SELECT * FROM bridge_dispatches WHERE id = ?')
+    .get(id) as unknown as BridgeDispatchRow;
+  return mapBridgeDispatch(row);
+}
+
+export function markBridgeDispatchQueuedFallback(id: string): void {
+  const now = nowIso();
+  db.prepare(
+    `UPDATE bridge_dispatches
+     SET status = 'queued_fallback', available_at = ?, updated_at = ?
+     WHERE id = ? AND status = 'in_flight'`
+  ).run(now, now, id);
+}
+
+export function listFallbackOutboxDispatches(): BridgeDispatchRecord[] {
+  const now = nowIso();
+  const cutoff = nowIso(-10 * 60 * 1000);
+  const rows = db
+    .prepare(
+      `SELECT * FROM bridge_dispatches
+       WHERE (status = 'queued_fallback' OR (status = 'in_flight' AND available_at <= ?))
+         AND created_at >= ?
+       ORDER BY created_at ASC
+       LIMIT 20`
+    )
+    .all(now, cutoff) as unknown as BridgeDispatchRow[];
+
+  const mapped = rows.map(mapBridgeDispatch);
+  const nextLease = nowIso(10_000);
+  for (const item of mapped) {
+    db.prepare(
+      `UPDATE bridge_dispatches
+       SET status = 'queued_fallback', available_at = ?, updated_at = ?
+       WHERE id = ? AND status IN ('in_flight', 'queued_fallback')`
+    ).run(nextLease, now, item.id);
+  }
+  return mapped;
+}
+
+export function ackBridgeDispatch(
+  id: string,
+  sentCount: number,
+  errorReason?: string
+): BridgeDispatchRecord | null {
+  const row = db
+    .prepare('SELECT * FROM bridge_dispatches WHERE id = ?')
+    .get(id) as unknown as BridgeDispatchRow | undefined;
+  if (!row) return null;
+
+  const item = mapBridgeDispatch(row);
+  const now = nowIso();
+  const nextStatus = sentCount > 0 ? 'dispatched' : 'failed';
+  const msgStatus: MessageStatus = sentCount > 0 ? 'auto_sent' : 'dispatch_failed';
+
+  db.prepare(
+    `UPDATE bridge_dispatches
+     SET status = ?, error_reason = ?, updated_at = ?
+     WHERE id = ?`
+  ).run(nextStatus, sentCount > 0 ? null : errorReason || '모바일 전송 실패', now, id);
+
+  db.prepare(`UPDATE messages SET status = ? WHERE id = ?`).run(
+    msgStatus,
+    item.incomingMessageId
+  );
+  for (const outId of item.outgoingMessageIds) {
+    db.prepare(`UPDATE messages SET status = ? WHERE id = ?`).run(msgStatus, outId);
+  }
+
+  const updated = db
+    .prepare('SELECT * FROM bridge_dispatches WHERE id = ?')
+    .get(id) as unknown as BridgeDispatchRow;
+  return mapBridgeDispatch(updated);
 }
 
 export function dismissQueueItem(id: string): QueueItem | null {

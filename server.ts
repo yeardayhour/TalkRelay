@@ -3,11 +3,13 @@ import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  ackBridgeDispatch,
   applyToneToAllRooms,
   approveQueueItem,
   clearPersonaMemories,
   clearRoomMessages,
   clearUncollectedDetections,
+  createBridgeDispatch,
   createPersonaMemory,
   createQueueItem,
   createRoom,
@@ -18,6 +20,7 @@ import {
   deleteToneProfile,
   deleteUncollectedDetection,
   dismissQueueItem,
+  findIncomingRoom,
   getBridgeSettings,
   getLastOutgoingMessageAt,
   getPersonaMemoryById,
@@ -28,6 +31,7 @@ import {
   getToneProfileById,
   getUncollectedDetectionById,
   insertMessage,
+  listFallbackOutboxDispatches,
   listOutboxQueue,
   listPersonaMemories,
   listQueue,
@@ -36,6 +40,7 @@ import {
   listRooms,
   listToneProfiles,
   listUncollectedDetections,
+  markBridgeDispatchQueuedFallback,
   markQueueDispatched,
   recordUncollectedDetection,
   rotateBridgeToken,
@@ -234,6 +239,7 @@ function formatGeminiError(err: unknown): { status: number; message: string } {
 
 async function processIncomingMessage(params: {
   roomKey: string;
+  channelKey?: string | null;
   senderName: string;
   messageText: string;
   isGroupChat: boolean;
@@ -243,10 +249,16 @@ async function processIncomingMessage(params: {
   const startedAt = Date.now();
   const bridge = getBridgeSettings('');
 
+  const resolvedIncoming = findIncomingRoom({
+    roomKey: params.roomKey,
+    channelKey: params.channelKey,
+    isGroupChat: params.isGroupChat,
+  });
+
   if (bridge.ignoreMediaOnlyNotifications && isMediaOnlyMessage(params.messageText)) {
     return {
       action: 'ignored_media' as const,
-      room: getRoomByKey(params.roomKey),
+      room: resolvedIncoming.room,
       incomingMessage: null,
       replyMessage: null,
       replyMessages: [] as ChatMessage[],
@@ -262,12 +274,13 @@ async function processIncomingMessage(params: {
     };
   }
 
-  let room: Room | null = getRoomByKey(params.roomKey);
+  let room: Room | null = resolvedIncoming.room;
+  const effectiveNewRoomKey = resolvedIncoming.resolvedRoomKey || params.roomKey;
 
   if (!room) {
     if (!bridge.collectUnknownRooms) {
       recordUncollectedDetection({
-        roomKey: params.roomKey,
+        roomKey: effectiveNewRoomKey,
         senderName: params.senderName,
         messageText: params.messageText,
         isGroupChat: params.isGroupChat,
@@ -291,8 +304,8 @@ async function processIncomingMessage(params: {
     }
 
     room = createRoom({
-      roomKey: params.roomKey,
-      displayName: params.roomKey,
+      roomKey: effectiveNewRoomKey,
+      displayName: params.roomKey || effectiveNewRoomKey,
       roomType: params.isGroupChat ? 'group' : 'direct',
       replyMode: bridge.defaultUnknownRoomMode,
       relationshipPreset: params.isGroupChat ? 'group_concise' : 'custom',
@@ -308,6 +321,7 @@ async function processIncomingMessage(params: {
       bubbleIntervalMs: 1200,
       keepNotifRecord: true,
       triggerKeywords: [],
+      channelKey: params.channelKey ?? null,
     });
   } else if (params.isGroupChat && room.roomType !== 'group') {
     room = updateRoom(room.id, { roomType: 'group' }) ?? room;
@@ -443,12 +457,13 @@ async function processIncomingMessage(params: {
       room.replyDelayMinSeconds,
       room.replyDelayMaxSeconds
     );
+    const initialStatus = params.source === 'android' ? 'pending_dispatch' : 'auto_sent';
     const incomingMessage = insertMessage({
       roomId: room.id,
       senderName: params.senderName,
       direction: 'incoming',
       content: params.messageText,
-      status: 'auto_sent',
+      status: initialStatus,
       source: params.source,
     });
 
@@ -458,14 +473,31 @@ async function processIncomingMessage(params: {
         senderName: '나 (AI 자동)',
         direction: 'outgoing',
         content: bubble,
-        status: 'auto_sent',
+        status: initialStatus,
         source: params.source,
         offsetMs: (idx + 1) * 20,
       })
     );
 
+    const dispatch =
+      params.source === 'android'
+        ? createBridgeDispatch({
+            roomId: room.id,
+            roomKey: room.roomKey,
+            channelKey: room.channelKey ?? params.channelKey ?? null,
+            incomingMessageId: incomingMessage.id,
+            outgoingMessageIds: replyMessages.map((m) => m.id),
+            replyBubbles: aiResult.replyBubbles,
+            bubbleIntervalMs: room.bubbleIntervalMs,
+            keepNotifRecord: room.keepNotifRecord,
+            status: 'in_flight',
+            availableDelayMs: Math.max(8_000, scheduledDelayMs + 10_000),
+          })
+        : null;
+
     return {
       action: 'reply' as const,
+      dispatchId: dispatch?.id ?? null,
       room: getRoomById(room.id)!,
       incomingMessage,
       replyMessage: replyMessages[0] ?? null,
@@ -496,6 +528,7 @@ async function processIncomingMessage(params: {
     roomId: room.id,
     roomKey: room.roomKey,
     roomDisplayName: room.displayName,
+    channelKey: room.channelKey ?? params.channelKey ?? null,
     incomingMessageId: incomingMessage.id,
     senderName: params.senderName,
     incomingText: params.messageText,
@@ -756,6 +789,9 @@ async function startServer() {
     if (req.body?.triggerKeywords !== undefined) {
       patch.triggerKeywords = sanitizeKeywords(req.body.triggerKeywords);
     }
+    if (req.body?.channelKey !== undefined) {
+      patch.channelKey = req.body.channelKey ? sanitizeString(req.body.channelKey, 160) || null : null;
+    }
     if (req.body?.isActive !== undefined) {
       patch.isActive = Boolean(req.body.isActive);
     }
@@ -930,6 +966,7 @@ async function startServer() {
   // Android NotificationListenerService Webhook Endpoints
   app.post('/api/kakao/incoming', requireAndroidBridgeAuth, async (req, res) => {
     const roomKey = sanitizeString(req.body?.roomKey, 80);
+    const channelKey = sanitizeString(req.body?.channelKey, 160) || null;
     const senderName = sanitizeString(req.body?.senderName, 60) || roomKey;
     const messageText = sanitizeString(req.body?.messageText, 2000);
     const isGroupChat = Boolean(req.body?.isGroupChat);
@@ -939,9 +976,17 @@ async function startServer() {
       return;
     }
 
+    let clientDisconnected = false;
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        clientDisconnected = true;
+      }
+    });
+
     try {
       const outcome = await processIncomingMessage({
         roomKey,
+        channelKey,
         senderName,
         messageText,
         isGroupChat,
@@ -949,9 +994,16 @@ async function startServer() {
       });
 
       if (outcome.action === 'reply') {
+        if ((clientDisconnected || req.destroyed || res.closed) && outcome.dispatchId) {
+          markBridgeDispatchQueuedFallback(outcome.dispatchId);
+          return;
+        }
         res.json({
           action: 'reply',
+          dispatchId: outcome.dispatchId,
+          roomId: outcome.room?.id ?? null,
           roomKey: outcome.room?.roomKey ?? roomKey,
+          channelKey: outcome.room?.channelKey ?? channelKey,
           replyText: outcome.replyBubbles.join('\n'),
           replyBubbles: outcome.replyBubbles,
           replyDelayMs: outcome.scheduledDelayMs,
@@ -961,25 +1013,52 @@ async function startServer() {
         return;
       }
 
+      if (clientDisconnected || req.destroyed || res.closed) {
+        return;
+      }
+
       if (outcome.action === 'queued') {
         res.json({
           action: 'queued',
+          roomId: outcome.room?.id ?? null,
           roomKey: outcome.room?.roomKey ?? roomKey,
+          channelKey: outcome.room?.channelKey ?? channelKey,
           queueId: outcome.queueItem?.id ?? null,
           downgradeReason: outcome.downgradeReason,
         });
         return;
       }
 
-      res.json({ action: outcome.action, roomKey: outcome.room?.roomKey ?? roomKey });
+      res.json({
+        action: outcome.action,
+        roomId: outcome.room?.id ?? null,
+        roomKey: outcome.room?.roomKey ?? roomKey,
+        channelKey: outcome.room?.channelKey ?? channelKey,
+      });
     } catch (err) {
+      if (clientDisconnected || req.destroyed || res.closed) {
+        return;
+      }
       const formatted = formatGeminiError(err);
       res.status(formatted.status).json({ error: formatted.message });
     }
   });
 
+  app.post('/api/kakao/dispatch/:id/ack', requireAndroidBridgeAuth, (req, res) => {
+    const id = sanitizeString(req.params.id, 64);
+    const sentCount =
+      req.body?.sentCount !== undefined ? clampInt(req.body.sentCount, 0, 20, 0) : 1;
+    const errorReason = sanitizeString(req.body?.errorReason, 300) || undefined;
+    const updated = ackBridgeDispatch(id, sentCount, errorReason);
+    if (!updated) {
+      res.status(404).json({ error: '전송 추적 항목을 찾을 수 없습니다.' });
+      return;
+    }
+    res.json({ ok: true, dispatch: updated });
+  });
+
   app.get('/api/kakao/outbox', requireAndroidBridgeAuth, (_req, res) => {
-    const items = listOutboxQueue().map((item) => {
+    const queueItems = listOutboxQueue().map((item) => {
       const room = getRoomById(item.roomId);
       const replyBubbles = item.finalReply
         .split(/\r?\n/)
@@ -987,7 +1066,9 @@ async function startServer() {
         .filter(Boolean);
       return {
         id: item.id,
+        roomId: item.roomId,
         roomKey: item.roomKey,
+        channelKey: item.channelKey ?? room?.channelKey ?? null,
         replyText: item.finalReply,
         replyBubbles,
         bubbleIntervalMs: room?.bubbleIntervalMs ?? 1200,
@@ -995,12 +1076,42 @@ async function startServer() {
         updatedAt: item.updatedAt,
       };
     });
-    res.json({ items });
+
+    const fallbackItems = listFallbackOutboxDispatches().map((item) => {
+      const room = getRoomById(item.roomId);
+      return {
+        id: item.id,
+        roomId: item.roomId,
+        roomKey: item.roomKey,
+        channelKey: item.channelKey ?? room?.channelKey ?? null,
+        replyText: item.replyBubbles.join('\n'),
+        replyBubbles: item.replyBubbles,
+        bubbleIntervalMs: item.bubbleIntervalMs ?? 1200,
+        keepNotifRecord: item.keepNotifRecord ?? true,
+        updatedAt: item.updatedAt,
+      };
+    });
+
+    res.json({ items: [...queueItems, ...fallbackItems] });
   });
 
   app.post('/api/kakao/outbox/:id/ack', requireAndroidBridgeAuth, (req, res) => {
     const id = sanitizeString(req.params.id, 64);
-    const updated = markQueueDispatched(id);
+    const sentCount =
+      req.body?.sentCount !== undefined ? clampInt(req.body.sentCount, 0, 20, 0) : 1;
+    const errorReason = sanitizeString(req.body?.errorReason, 300) || undefined;
+
+    if (id.startsWith('dsp_')) {
+      const updated = ackBridgeDispatch(id, sentCount, errorReason);
+      if (!updated) {
+        res.status(404).json({ error: '대기 항목을 찾을 수 없습니다.' });
+        return;
+      }
+      res.json({ ok: true, item: updated });
+      return;
+    }
+
+    const updated = markQueueDispatched(id, sentCount, errorReason);
     if (!updated) {
       res.status(404).json({ error: '대기 항목을 찾을 수 없습니다.' });
       return;
@@ -1439,7 +1550,11 @@ async function startServer() {
   app.post('/api/memories/extract-kakao', async (req, res) => {
     const speakerName = sanitizeString(req.body?.speakerName, 60);
     const styleHint = sanitizeString(req.body?.styleHint, 500);
-    const scope = sanitizeString(req.body?.scope, 64) || 'global';
+    const rawScope = sanitizeString(req.body?.scope, 64) || 'global';
+    const targetRoom = rawScope !== 'global' ? getRoomById(rawScope) : null;
+    const scope = targetRoom ? targetRoom.id : 'global';
+    const scopeMode =
+      req.body?.scopeMode === 'room_only' ? 'room_only' : 'split_relationship';
     const excerpts = Array.isArray(req.body?.excerpts)
       ? (req.body.excerpts as unknown[])
           .map((e) => sanitizeString(e, 450))
@@ -1453,20 +1568,32 @@ async function startServer() {
     }
 
     try {
-      const existingMemories = listPersonaMemories();
+      const existingMemories = listPersonaMemories(scope === 'global' ? undefined : scope);
       const extracted = await extractSelfMemoryFromKakao({
         speakerName,
         excerpts,
         existingMemories,
-        styleHint,
+        styleHint: targetRoom
+          ? `${styleHint ? `${styleHint} · ` : ''}대화방 대상: ${targetRoom.displayName}`
+          : styleHint,
       });
 
       const savedResult = upsertPersonaMemories(
-        extracted.memories.map((m) => ({
-          ...m,
-          scope: m.category === 'relationship' && scope !== 'global' ? scope : 'global',
-          source: 'kakao_extract',
-        }))
+        extracted.memories.map((m) => {
+          let resolvedScope = 'global';
+          if (scope !== 'global') {
+            if (scopeMode === 'room_only') {
+              resolvedScope = scope;
+            } else if (m.category === 'relationship' || m.category === 'life_event') {
+              resolvedScope = scope;
+            }
+          }
+          return {
+            ...m,
+            scope: resolvedScope,
+            source: 'kakao_extract',
+          };
+        })
       );
 
       res.json({

@@ -403,17 +403,30 @@ class MainActivity : AppCompatActivity() {
                 uiScope.launch {
                     var sentCount = 0
                     withContext(Dispatchers.IO) {
+                        val expectedGroup = room?.let { it.roomType == "group" }
                         for ((idx, bubble) in bubbles.withIndex()) {
                             if (idx > 0) {
                                 delay(intervalMs)
                             }
-                            val ok = RemoteInputCache.sendReplyByKeys(
-                                this@MainActivity,
-                                bubble,
-                                item.channelKey,
-                                item.roomId,
-                                item.roomKey
+                            var ok = RemoteInputCache.sendReplyByTarget(
+                                context = this@MainActivity,
+                                replyText = bubble,
+                                channelKeys = listOf(item.channelKey, room?.channelKey),
+                                roomIds = listOf(item.roomId),
+                                roomNames = listOf(item.roomKey, item.roomDisplayName),
+                                expectedIsGroupChat = expectedGroup
                             )
+                            if (!ok) {
+                                KakaoNotificationListener.refreshCacheIfAlive()
+                                ok = RemoteInputCache.sendReplyByTarget(
+                                    context = this@MainActivity,
+                                    replyText = bubble,
+                                    channelKeys = listOf(item.channelKey, room?.channelKey),
+                                    roomIds = listOf(item.roomId),
+                                    roomNames = listOf(item.roomKey, item.roomDisplayName),
+                                    expectedIsGroupChat = expectedGroup
+                                )
+                            }
                             if (!ok) break
                             sentCount += 1
                             store.addMessage(item.roomId, "나 (승인됨)", "outgoing", bubble)

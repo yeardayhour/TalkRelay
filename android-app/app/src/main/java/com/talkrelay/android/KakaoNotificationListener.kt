@@ -4,10 +4,12 @@ import android.app.Notification
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -26,6 +28,13 @@ class KakaoNotificationListener : NotificationListenerService() {
         private const val KAKAO_PACKAGE = "com.kakao.talk"
         const val ACTION_DATA_UPDATED = "com.talkrelay.android.DATA_UPDATED"
 
+        @Volatile
+        private var activeInstance: KakaoNotificationListener? = null
+
+        fun refreshCacheIfAlive() {
+            activeInstance?.refreshRemoteInputCacheFromActiveNotifications()
+        }
+
         private val NOISE_COUNT_REGEX = Regex("^\\+?\\d+(\\s*(개|명|건))?$")
         private val NOISE_UNREAD_KO_REGEX = Regex("^(\\d+개의\\s*)?(새|안\\s*읽은|읽지\\s*않은)\\s*메시지(\\s*\\d+개?)?$")
         private val NOISE_MSG_COUNT_KO_REGEX = Regex("^메시지\\s*\\d+개?$")
@@ -43,18 +52,42 @@ class KakaoNotificationListener : NotificationListenerService() {
     private data class PendingMsg(
         val senderName: String,
         val text: String,
-        val notifChannelKey: String?,
+        val notifChannelKey: String,
+        val detectedRoomKey: String,
+        val safeRoomName: String?,
         val isGroupChat: Boolean
+    )
+
+    private data class ParsedKakaoNotif(
+        val title: String,
+        val safeRoomTitle: String?,
+        val detectedRoomKey: String,
+        val senderName: String,
+        val messageText: String,
+        val isGroupChat: Boolean,
+        val notifChannelKey: String,
+        val alternateRoomKeys: List<String>,
+        val replyAction: NotificationCompat.Action?,
+        val debugDetails: String
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val recentKeys = LinkedHashSet<String>()
     private val pendingJobs = ConcurrentHashMap<String, Job>()
     private val pendingBatches = ConcurrentHashMap<String, MutableList<PendingMsg>>()
+    private val inFlightStandaloneRooms = ConcurrentHashMap.newKeySet<String>()
+
+    private val pendingBridgeJobs = ConcurrentHashMap<String, Job>()
+    private val pendingBridgeBatches = ConcurrentHashMap<String, MutableList<PendingMsg>>()
+    private val inFlightBridgeKeys = ConcurrentHashMap.newKeySet<String>()
+
+    private val outboxRetryCounts = ConcurrentHashMap<String, Int>()
+    private val inFlightOutboxIds = ConcurrentHashMap.newKeySet<String>()
     private lateinit var store: LocalStore
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
         store = LocalStore(this)
         startBridgeOutboxPoller()
     }
@@ -62,37 +95,18 @@ class KakaoNotificationListener : NotificationListenerService() {
     private fun startBridgeOutboxPoller() {
         scope.launch {
             while (true) {
-                delay(5000L)
+                delay(2500L)
                 if (!store.isAppEnabled() || store.getEngineMode() != "bridge") continue
                 if (BuildConfig.SERVER_URL.isBlank() || BuildConfig.BRIDGE_TOKEN.isBlank()) continue
                 try {
                     val items = GeminiReplyService.fetchBridgeOutbox()
                     for (item in items) {
-                        var sentAny = false
-                        val sentBubbles = mutableListOf<String>()
-                        for ((idx, bubble) in item.replyBubbles.withIndex()) {
-                            if (idx > 0) delay(item.bubbleIntervalMs.coerceIn(300L, 5000L))
-                            val ok = RemoteInputCache.sendReplyByKeys(
-                                this@KakaoNotificationListener,
-                                bubble,
-                                item.roomKey
-                            )
-                            if (ok) {
-                                sentAny = true
-                                sentBubbles.add(bubble)
-                            }
-                        }
-                        if (sentAny) {
-                            GeminiReplyService.ackBridgeOutbox(item.id)
-                            if (item.keepNotifRecord && store.isKeepNotifRecordGlobal()) {
-                                ApprovalNotificationHelper.showAutoReplyHistoryNotification(
-                                    context = this@KakaoNotificationListener,
-                                    roomId = item.roomKey,
-                                    roomDisplayName = item.roomKey,
-                                    senderName = item.roomKey,
-                                    incomingLines = listOf("(웹 승인 대기함 전송)"),
-                                    sentBubbles = sentBubbles
-                                )
+                        if (!inFlightOutboxIds.add(item.id)) continue
+                        scope.launch {
+                            try {
+                                dispatchOutboxItem(item)
+                            } finally {
+                                inFlightOutboxIds.remove(item.id)
                             }
                         }
                     }
@@ -103,7 +117,59 @@ class KakaoNotificationListener : NotificationListenerService() {
         }
     }
 
+    private suspend fun dispatchOutboxItem(item: BridgeOutboxItem) {
+        var sentAny = false
+        val sentBubbles = mutableListOf<String>()
+        for ((idx, bubble) in item.replyBubbles.withIndex()) {
+            if (idx > 0) delay(item.bubbleIntervalMs.coerceIn(300L, 5000L))
+            val ok = sendReplyWithActiveFallback(
+                replyText = bubble,
+                channelKeys = listOf(item.channelKey),
+                roomIds = listOf(item.roomId),
+                roomNames = listOf(item.roomKey),
+                expectedIsGroupChat = null
+            )
+            if (ok) {
+                sentAny = true
+                sentBubbles.add(bubble)
+            }
+        }
+        if (sentAny) {
+            outboxRetryCounts.remove(item.id)
+            GeminiReplyService.ackBridgeOutbox(item.id, sentBubbles.size)
+            store.appendNotifDebug("✅ 아웃박스 카톡 전송 완료 (${item.roomKey}, ${sentBubbles.size}개)")
+            if (item.keepNotifRecord && store.isKeepNotifRecordGlobal()) {
+                ApprovalNotificationHelper.showAutoReplyHistoryNotification(
+                    context = this@KakaoNotificationListener,
+                    roomId = item.roomId ?: item.roomKey,
+                    roomDisplayName = item.roomKey,
+                    senderName = item.roomKey,
+                    incomingLines = listOf("(웹 브릿지 전송)"),
+                    sentBubbles = sentBubbles
+                )
+            }
+            notifyUiUpdated()
+        } else {
+            val attempts = (outboxRetryCounts[item.id] ?: 0) + 1
+            if (attempts >= 2) {
+                outboxRetryCounts.remove(item.id)
+                GeminiReplyService.ackBridgeOutbox(
+                    item.id,
+                    0,
+                    "카톡 알림이 닫혀 있어 답장할 수 없습니다"
+                )
+                store.appendNotifDebug("❌ 아웃박스 카톡 전송 실패 (${item.roomKey}): 알림이 닫혀 있거나 답장 액션이 없습니다")
+                notifyUiUpdated()
+            } else {
+                outboxRetryCounts[item.id] = attempts
+            }
+        }
+    }
+
     override fun onDestroy() {
+        if (activeInstance === this) {
+            activeInstance = null
+        }
         super.onDestroy()
         scope.cancel()
     }
@@ -116,13 +182,16 @@ class KakaoNotificationListener : NotificationListenerService() {
         handleNotification(sbn, rankingMap ?: currentRanking)
     }
 
-    private fun handleNotification(sbn: StatusBarNotification?, rankingMap: RankingMap?) {
-        if (sbn == null || sbn.packageName != KAKAO_PACKAGE) return
-        if (!store.isAppEnabled()) return
-        val notification = sbn.notification ?: return
-        if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
+    private fun parseKakaoNotification(
+        sbn: StatusBarNotification?,
+        rankingMap: RankingMap?,
+        requireText: Boolean
+    ): ParsedKakaoNotif? {
+        if (sbn == null || sbn.packageName != KAKAO_PACKAGE) return null
+        val notification = sbn.notification ?: return null
+        if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return null
 
-        val extras = notification.extras ?: return
+        val extras = notification.extras ?: return null
         val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
         val titleBig = extras.getCharSequence(Notification.EXTRA_TITLE_BIG)?.toString()?.trim().orEmpty()
         val subText = extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()?.trim().orEmpty()
@@ -141,11 +210,7 @@ class KakaoNotificationListener : NotificationListenerService() {
             .ifBlank { extractSenderFromRawMessages(extras) }
 
         val messageText = extractMessageText(extras, lastMessage)
-        if (messageText.isBlank()) return
-
-        if (store.isIgnoreMediaOnly() && isMediaOnlyMessage(messageText)) {
-            return
-        }
+        if (requireText && messageText.isBlank()) return null
 
         val shortcutInfoLabel = extractShortcutLabel(sbn, rankingMap)
         val carRoomTitle = extractCarParticipant(notification)
@@ -210,6 +275,8 @@ class KakaoNotificationListener : NotificationListenerService() {
             ).firstOrNull { it.isNotBlank() }.orEmpty()
         }
 
+        if (detectedRoomKey.isBlank()) return null
+
         val senderName = if (isGroupChat) {
             msgSender
                 .ifBlank { extractSenderFromTitle(title, detectedRoomKey) }
@@ -219,21 +286,67 @@ class KakaoNotificationListener : NotificationListenerService() {
             title.ifBlank { msgSender }.ifBlank { detectedRoomKey }
         }
 
-        if (detectedRoomKey.isBlank()) return
+        val safeRoomTitle = if (isGroupChat && (title == msgSender || title == senderName)) {
+            null
+        } else {
+            title.takeIf { it.isNotBlank() }
+        }
 
         val notifChannelKey = extractNotifChannelKey(sbn, notification)
         val alternateRoomKeys = listOf(
             validSubText,
             validShortcutLabel,
-            title,
+            safeRoomTitle.orEmpty(),
             validMsgConvTitle,
             validExtraConvTitle,
             validSummaryText,
             validCarRoom,
             validWearableRoom
-        ).filter { it.isNotBlank() }.distinct()
+        ).filter { it.isNotBlank() && (!isGroupChat || it != msgSender) }.distinct()
 
-        val dedupeKey = "${sbn.key}|${sbn.postTime}|${notifChannelKey.orEmpty()}|$detectedRoomKey|$senderName|$messageText"
+        val extraDebug = collectExtraDebugSummary(extras)
+        val sbnTag = sbn.tag.orEmpty()
+        val shortcutId = notification.shortcutId.orEmpty()
+        val template = extras.getString(Notification.EXTRA_TEMPLATE).orEmpty()
+        val ticker = notification.tickerText?.toString()?.trim().orEmpty()
+        val debugDetails = "title='$title', sub='$subText', summary='$summaryText', info='$infoText', " +
+            "conv='$msgConvTitle', extraConv='$extraConvTitle', hiddenConv='$hiddenConvTitle', " +
+            "shortcutLabel='$shortcutInfoLabel', car='$carRoomTitle', wear='$wearableRoomTitle', " +
+            "titleBig='$titleBig', msgSender='$msgSender', msgIsGroup=$msgIsGroup, " +
+            "tpl='$template', ticker='$ticker', tag='$sbnTag', shortcut='$shortcutId'$extraDebug"
+
+        return ParsedKakaoNotif(
+            title = title,
+            safeRoomTitle = safeRoomTitle,
+            detectedRoomKey = detectedRoomKey,
+            senderName = senderName,
+            messageText = messageText,
+            isGroupChat = isGroupChat,
+            notifChannelKey = notifChannelKey,
+            alternateRoomKeys = alternateRoomKeys,
+            replyAction = findReplyAction(notification),
+            debugDetails = debugDetails
+        )
+    }
+
+    private fun handleNotification(sbn: StatusBarNotification?, rankingMap: RankingMap?) {
+        if (!store.isAppEnabled()) return
+        val parsed = parseKakaoNotification(sbn, rankingMap, requireText = true) ?: return
+        val safeSbn = sbn ?: return
+
+        val detectedRoomKey = parsed.detectedRoomKey
+        val senderName = parsed.senderName
+        val messageText = parsed.messageText
+        val isGroupChat = parsed.isGroupChat
+        val notifChannelKey = parsed.notifChannelKey
+        val alternateRoomKeys = parsed.alternateRoomKeys
+        val replyAction = parsed.replyAction
+
+        if (store.isIgnoreMediaOnly() && isMediaOnlyMessage(messageText)) {
+            return
+        }
+
+        val dedupeKey = "${safeSbn.key}|${safeSbn.postTime}|$notifChannelKey|$detectedRoomKey|$senderName|$messageText"
         synchronized(recentKeys) {
             if (!recentKeys.add(dedupeKey)) return
             if (recentKeys.size > 150) {
@@ -245,20 +358,9 @@ class KakaoNotificationListener : NotificationListenerService() {
             }
         }
 
-        val extraDebug = collectExtraDebugSummary(extras)
-        val sbnTag = sbn.tag.orEmpty()
-        val shortcutId = notification.shortcutId.orEmpty()
-        val template = extras.getString(Notification.EXTRA_TEMPLATE).orEmpty()
-        val ticker = notification.tickerText?.toString()?.trim().orEmpty()
-
         store.appendNotifDebug(
             "방='$detectedRoomKey' | 보낸이='$senderName' | 단톡=${if (isGroupChat) "Y" else "N"} " +
-                "| ch='${notifChannelKey.orEmpty()}' " +
-                "(title='$title', sub='$subText', summary='$summaryText', info='$infoText', " +
-                "conv='$msgConvTitle', extraConv='$extraConvTitle', hiddenConv='$hiddenConvTitle', " +
-                "shortcutLabel='$shortcutInfoLabel', car='$carRoomTitle', wear='$wearableRoomTitle', " +
-                "titleBig='$titleBig', msgSender='$msgSender', msgIsGroup=$msgIsGroup, " +
-                "tpl='$template', ticker='$ticker', tag='$sbnTag', shortcut='$shortcutId'$extraDebug)"
+                "| ch='$notifChannelKey' (${parsed.debugDetails})"
         )
 
         store.recordRecentNotifRoom(
@@ -269,14 +371,6 @@ class KakaoNotificationListener : NotificationListenerService() {
             isGroupChat = isGroupChat
         )
 
-        val replyAction = findReplyAction(notification)
-        if (replyAction != null) {
-            RemoteInputCache.putAll(
-                listOf(notifChannelKey, detectedRoomKey, title),
-                replyAction
-            )
-        }
-
         val matchedExisting = store.findExistingRoom(
             detectedRoomKey = detectedRoomKey,
             alternateRoomKeys = alternateRoomKeys,
@@ -284,63 +378,52 @@ class KakaoNotificationListener : NotificationListenerService() {
             channelKey = notifChannelKey
         )
 
-        if (store.getEngineMode() == "bridge") {
-            val bridgeRoomKey = matchedExisting?.roomKey ?: detectedRoomKey
-            if (replyAction != null) {
-                RemoteInputCache.putAll(
-                    listOf(
-                        notifChannelKey,
-                        matchedExisting?.channelKey,
-                        matchedExisting?.id,
-                        bridgeRoomKey,
-                        detectedRoomKey,
-                        title
-                    ),
-                    replyAction
+        if (replyAction != null) {
+            RemoteInputCache.putTarget(
+                action = replyAction,
+                channelKey = notifChannelKey,
+                roomId = matchedExisting?.id,
+                roomKey = matchedExisting?.roomKey ?: detectedRoomKey,
+                extraRoomNames = listOf(detectedRoomKey, parsed.safeRoomTitle),
+                isGroupChat = isGroupChat
+            )
+            if (!matchedExisting?.channelKey.isNullOrBlank() && matchedExisting?.channelKey != notifChannelKey) {
+                RemoteInputCache.putTarget(
+                    action = replyAction,
+                    channelKey = matchedExisting?.channelKey,
+                    roomId = matchedExisting?.id,
+                    isGroupChat = isGroupChat
                 )
             }
-            scope.launch {
-                try {
-                    val outcome = GeminiReplyService.callTalkRelayBridge(
-                        roomKey = bridgeRoomKey,
+        }
+
+        if (store.getEngineMode() == "bridge") {
+            val bridgeRoomKey = matchedExisting?.roomKey ?: detectedRoomKey
+            val bridgeBatchKey = matchedExisting?.channelKey ?: notifChannelKey
+
+            val bridgeBatch = pendingBridgeBatches.getOrPut(bridgeBatchKey) { mutableListOf() }
+            synchronized(bridgeBatch) {
+                bridgeBatch.add(
+                    PendingMsg(
                         senderName = senderName,
-                        messageText = messageText,
+                        text = messageText,
+                        notifChannelKey = notifChannelKey,
+                        detectedRoomKey = detectedRoomKey,
+                        safeRoomName = parsed.safeRoomTitle,
                         isGroupChat = isGroupChat
                     )
-                    if (outcome.action == "reply" && outcome.replyBubbles.isNotEmpty()) {
-                        if (outcome.replyDelayMs > 0) delay(outcome.replyDelayMs)
-                        val sentBubbles = mutableListOf<String>()
-                        for ((idx, bubble) in outcome.replyBubbles.withIndex()) {
-                            if (idx > 0) delay(outcome.bubbleIntervalMs.coerceIn(300L, 5000L))
-                            val ok = RemoteInputCache.sendReplyByKeys(
-                                this@KakaoNotificationListener,
-                                bubble,
-                                notifChannelKey,
-                                matchedExisting?.channelKey,
-                                matchedExisting?.id,
-                                bridgeRoomKey,
-                                detectedRoomKey,
-                                title
-                            )
-                            if (ok) sentBubbles.add(bubble)
-                        }
-                        if (sentBubbles.isNotEmpty() && outcome.keepNotifRecord && store.isKeepNotifRecordGlobal()) {
-                            ApprovalNotificationHelper.showAutoReplyHistoryNotification(
-                                context = this@KakaoNotificationListener,
-                                roomId = matchedExisting?.id ?: bridgeRoomKey,
-                                roomDisplayName = matchedExisting?.displayName ?: bridgeRoomKey,
-                                senderName = senderName,
-                                incomingLines = listOf(messageText),
-                                sentBubbles = sentBubbles
-                            )
-                        }
-                    }
-                    notifyUiUpdated()
-                } catch (e: Exception) {
-                    Log.e(TAG, "Bridge error", e)
-                    store.appendNotifDebug("❌ 브릿지 오류: ${e.message ?: "알 수 없는 오류"}")
-                    notifyUiUpdated()
+                )
+            }
+
+            if (!inFlightBridgeKeys.contains(bridgeBatchKey)) {
+                if (store.isDebounceEnabled()) {
+                    pendingBridgeJobs[bridgeBatchKey]?.cancel()
                 }
+                pendingBridgeJobs[bridgeBatchKey] = launchBridgeBatchJob(
+                    batchKey = bridgeBatchKey,
+                    bridgeRoomKey = bridgeRoomKey,
+                    matchedExisting = matchedExisting
+                )
             }
             return
         }
@@ -360,9 +443,13 @@ class KakaoNotificationListener : NotificationListenerService() {
         )
 
         if (replyAction != null) {
-            RemoteInputCache.putAll(
-                listOf(notifChannelKey, room.channelKey, room.id, room.roomKey, detectedRoomKey),
-                replyAction
+            RemoteInputCache.putTarget(
+                action = replyAction,
+                channelKey = notifChannelKey,
+                roomId = room.id,
+                roomKey = room.roomKey,
+                extraRoomNames = listOf(detectedRoomKey, parsed.safeRoomTitle),
+                isGroupChat = isGroupChat
             )
         }
 
@@ -372,19 +459,163 @@ class KakaoNotificationListener : NotificationListenerService() {
             return
         }
 
-        // 연속 메시지 묶기(Debounce) + 대답 텀(Reply Delay)
         val batchList = pendingBatches.getOrPut(room.id) { mutableListOf() }
         synchronized(batchList) {
-            batchList.add(PendingMsg(senderName, messageText, notifChannelKey, isGroupChat))
+            batchList.add(
+                PendingMsg(
+                    senderName = senderName,
+                    text = messageText,
+                    notifChannelKey = notifChannelKey,
+                    detectedRoomKey = detectedRoomKey,
+                    safeRoomName = parsed.safeRoomTitle,
+                    isGroupChat = isGroupChat
+                )
+            )
         }
 
-        if (store.isDebounceEnabled()) {
-            pendingJobs[room.id]?.cancel()
+        if (!inFlightStandaloneRooms.contains(room.id)) {
+            if (store.isDebounceEnabled()) {
+                pendingJobs[room.id]?.cancel()
+            }
+            pendingJobs[room.id] = launchStandaloneBatchJob(room)
         }
+    }
 
-        val job = scope.launch {
+    private fun launchBridgeBatchJob(
+        batchKey: String,
+        bridgeRoomKey: String,
+        matchedExisting: RoomConfig?
+    ): Job {
+        return scope.launch {
+            var markedInFlight = false
             try {
-                val freshRoom = store.getRoomById(room.id) ?: room
+                if (store.isDebounceEnabled()) {
+                    delay(1500L)
+                }
+
+                inFlightBridgeKeys.add(batchKey)
+                markedInFlight = true
+
+                val bridgeBatch = pendingBridgeBatches[batchKey] ?: return@launch
+                val drained: List<PendingMsg>
+                synchronized(bridgeBatch) {
+                    drained = bridgeBatch.toList()
+                    bridgeBatch.clear()
+                }
+                if (drained.isEmpty()) return@launch
+
+                val latestMsg = drained.last()
+                val combinedText = if (drained.size == 1) {
+                    drained.first().text
+                } else {
+                    drained.joinToString("\n") { msg ->
+                        if (latestMsg.isGroupChat) "[${msg.senderName}] ${msg.text}" else msg.text
+                    }
+                }
+
+                val requestStartElapsedMs = SystemClock.elapsedRealtime()
+                val outcome = GeminiReplyService.callTalkRelayBridge(
+                    roomKey = bridgeRoomKey,
+                    channelKey = latestMsg.notifChannelKey,
+                    senderName = latestMsg.senderName,
+                    messageText = combinedText,
+                    isGroupChat = latestMsg.isGroupChat
+                )
+                val serverElapsedMs = (SystemClock.elapsedRealtime() - requestStartElapsedMs).coerceAtLeast(0L)
+
+                if (outcome.action == "reply" && outcome.replyBubbles.isNotEmpty()) {
+                    val remainingDelayMs = (outcome.replyDelayMs - serverElapsedMs).coerceAtLeast(0L)
+                    if (remainingDelayMs > 0) {
+                        delay(remainingDelayMs)
+                    }
+
+                    val targetChannelKeys = listOf(
+                        outcome.channelKey,
+                        latestMsg.notifChannelKey,
+                        matchedExisting?.channelKey
+                    )
+                    val targetRoomIds = listOf(outcome.roomId, matchedExisting?.id)
+                    val targetRoomNames = listOf(
+                        outcome.roomKey,
+                        bridgeRoomKey,
+                        latestMsg.detectedRoomKey,
+                        latestMsg.safeRoomName
+                    )
+
+                    val sentBubbles = mutableListOf<String>()
+                    for ((idx, bubble) in outcome.replyBubbles.withIndex()) {
+                        if (idx > 0) delay(outcome.bubbleIntervalMs.coerceIn(300L, 5000L))
+                        val ok = sendReplyWithActiveFallback(
+                            replyText = bubble,
+                            channelKeys = targetChannelKeys,
+                            roomIds = targetRoomIds,
+                            roomNames = targetRoomNames,
+                            expectedIsGroupChat = latestMsg.isGroupChat
+                        )
+                        if (ok) sentBubbles.add(bubble)
+                    }
+
+                    val errMsg = if (sentBubbles.isEmpty()) {
+                        "카톡 알림이 닫혀 있거나 답장 액션이 없습니다"
+                    } else {
+                        null
+                    }
+                    outcome.dispatchId?.let { dispatchId ->
+                        runCatching {
+                            GeminiReplyService.ackBridgeDispatch(
+                                dispatchId = dispatchId,
+                                sentCount = sentBubbles.size,
+                                errorReason = errMsg
+                            )
+                        }
+                    }
+
+                    val labelName = matchedExisting?.displayName ?: outcome.roomKey ?: bridgeRoomKey
+                    if (sentBubbles.isNotEmpty()) {
+                        store.appendNotifDebug("✅ 브릿지 카톡 전송 완료 ($labelName, ${sentBubbles.size}개, 서버 ${serverElapsedMs}ms)")
+                        if (outcome.keepNotifRecord && store.isKeepNotifRecordGlobal()) {
+                            ApprovalNotificationHelper.showAutoReplyHistoryNotification(
+                                context = this@KakaoNotificationListener,
+                                roomId = outcome.roomId ?: matchedExisting?.id ?: bridgeRoomKey,
+                                roomDisplayName = labelName,
+                                senderName = latestMsg.senderName,
+                                incomingLines = drained.map { it.text },
+                                sentBubbles = sentBubbles
+                            )
+                        }
+                    } else {
+                        store.appendNotifDebug("❌ 모바일 카톡 전송 실패 ($labelName): $errMsg")
+                    }
+                }
+                notifyUiUpdated()
+            } catch (_: CancellationException) {
+                // Debounced by a newer consecutive message in the same room before HTTP request started
+            } catch (e: Exception) {
+                Log.e(TAG, "Bridge error", e)
+                store.appendNotifDebug("❌ 브릿지 오류: ${e.message ?: "알 수 없는 오류"} (아웃박스로 재시도 대기)")
+                notifyUiUpdated()
+            } finally {
+                if (markedInFlight) {
+                    inFlightBridgeKeys.remove(batchKey)
+                    val remaining = pendingBridgeBatches[batchKey]
+                    val hasMore = remaining?.let { synchronized(it) { it.isNotEmpty() } } ?: false
+                    if (hasMore) {
+                        pendingBridgeJobs[batchKey] = launchBridgeBatchJob(
+                            batchKey = batchKey,
+                            bridgeRoomKey = bridgeRoomKey,
+                            matchedExisting = matchedExisting
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun launchStandaloneBatchJob(initialRoom: RoomConfig): Job {
+        return scope.launch {
+            var markedInFlight = false
+            try {
+                val freshRoom = store.getRoomById(initialRoom.id) ?: initialRoom
                 val waitMs = if (freshRoom.replyMode == "auto") {
                     computeReplyDelayMs(freshRoom.replyDelayMinSeconds, freshRoom.replyDelayMaxSeconds)
                 } else if (store.isDebounceEnabled()) {
@@ -397,6 +628,10 @@ class KakaoNotificationListener : NotificationListenerService() {
                     delay(waitMs)
                 }
 
+                inFlightStandaloneRooms.add(initialRoom.id)
+                markedInFlight = true
+
+                val batchList = pendingBatches[initialRoom.id] ?: return@launch
                 val drained: List<PendingMsg>
                 synchronized(batchList) {
                     drained = batchList.toList()
@@ -404,8 +639,9 @@ class KakaoNotificationListener : NotificationListenerService() {
                 }
                 if (drained.isEmpty()) return@launch
 
-                val latestChannelKey = drained.last().notifChannelKey ?: notifChannelKey
-                val primarySender = drained.last().senderName
+                val latestMsg = drained.last()
+                val latestChannelKey = latestMsg.notifChannelKey
+                val primarySender = latestMsg.senderName
                 val combinedIncoming = if (drained.size == 1) {
                     drained.first().text
                 } else {
@@ -483,13 +719,12 @@ class KakaoNotificationListener : NotificationListenerService() {
                         if (idx > 0) {
                             delay(bubbleInterval)
                         }
-                        val sent = RemoteInputCache.sendReplyByKeys(
-                            this@KakaoNotificationListener,
-                            bubble,
-                            latestChannelKey,
-                            freshRoom.channelKey,
-                            freshRoom.id,
-                            freshRoom.roomKey
+                        val sent = sendReplyWithActiveFallback(
+                            replyText = bubble,
+                            channelKeys = listOf(latestChannelKey, freshRoom.channelKey),
+                            roomIds = listOf(freshRoom.id),
+                            roomNames = listOf(freshRoom.roomKey, latestMsg.detectedRoomKey, latestMsg.safeRoomName),
+                            expectedIsGroupChat = (freshRoom.roomType == "group")
                         )
                         if (sent) {
                             sentBubbles.add(bubble)
@@ -504,7 +739,6 @@ class KakaoNotificationListener : NotificationListenerService() {
                     }
 
                     if (sentBubbles.isNotEmpty()) {
-                        // 자동 답장 후 모바일 알림창에 카톡 수신·답장 기록 유지
                         if (freshRoom.keepNotifRecord && store.isKeepNotifRecordGlobal()) {
                             ApprovalNotificationHelper.showAutoReplyHistoryNotification(
                                 context = this@KakaoNotificationListener,
@@ -537,15 +771,24 @@ class KakaoNotificationListener : NotificationListenerService() {
                 }
 
                 notifyUiUpdated()
-            } catch (e: kotlinx.coroutines.CancellationException) {
+            } catch (_: CancellationException) {
                 // Debounced by a newer consecutive message in the same room
             } catch (e: Exception) {
                 Log.e(TAG, "Error handling KakaoTalk notification", e)
                 store.appendNotifDebug("❌ 답장 생성 오류: ${e.message ?: "알 수 없는 오류"}")
                 notifyUiUpdated()
+            } finally {
+                if (markedInFlight) {
+                    inFlightStandaloneRooms.remove(initialRoom.id)
+                    val remaining = pendingBatches[initialRoom.id]
+                    val hasMore = remaining?.let { synchronized(it) { it.isNotEmpty() } } ?: false
+                    if (hasMore) {
+                        val latestRoom = store.getRoomById(initialRoom.id) ?: initialRoom
+                        pendingJobs[initialRoom.id] = launchStandaloneBatchJob(latestRoom)
+                    }
+                }
             }
         }
-        pendingJobs[room.id] = job
     }
 
     private fun computeReplyDelayMs(minSec: Int, maxSec: Int): Long {
@@ -591,7 +834,7 @@ class KakaoNotificationListener : NotificationListenerService() {
         return false
     }
 
-    private fun extractNotifChannelKey(sbn: StatusBarNotification, notification: Notification): String? {
+    private fun extractNotifChannelKey(sbn: StatusBarNotification, notification: Notification): String {
         val shortcut = notification.shortcutId?.trim()?.takeIf { it.isNotEmpty() }
         if (shortcut != null) return "shortcut:$shortcut"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -600,7 +843,9 @@ class KakaoNotificationListener : NotificationListenerService() {
         }
         val tag = sbn.tag?.trim()?.takeIf { it.isNotEmpty() }
         if (tag != null) return "tag:$tag"
-        return null
+        val key = sbn.key?.trim()?.takeIf { it.isNotEmpty() }
+        if (key != null) return "sbn:$key"
+        return "id:${sbn.id}"
     }
 
     private fun extractShortcutLabel(sbn: StatusBarNotification, rankingMap: RankingMap?): String {
@@ -748,6 +993,70 @@ class KakaoNotificationListener : NotificationListenerService() {
         return extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim()
             ?: extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim()
             ?: ""
+    }
+
+    private fun sendReplyWithActiveFallback(
+        replyText: String,
+        channelKeys: List<String?>,
+        roomIds: List<String?>,
+        roomNames: List<String?>,
+        expectedIsGroupChat: Boolean?
+    ): Boolean {
+        if (
+            RemoteInputCache.sendReplyByTarget(
+                context = this,
+                replyText = replyText,
+                channelKeys = channelKeys,
+                roomIds = roomIds,
+                roomNames = roomNames,
+                expectedIsGroupChat = expectedIsGroupChat
+            )
+        ) {
+            return true
+        }
+        refreshRemoteInputCacheFromActiveNotifications()
+        return RemoteInputCache.sendReplyByTarget(
+            context = this,
+            replyText = replyText,
+            channelKeys = channelKeys,
+            roomIds = roomIds,
+            roomNames = roomNames,
+            expectedIsGroupChat = expectedIsGroupChat
+        )
+    }
+
+    private fun refreshRemoteInputCacheFromActiveNotifications() {
+        try {
+            val active = activeNotifications ?: return
+            for (sbn in active) {
+                val parsed = parseKakaoNotification(sbn, currentRanking, requireText = false) ?: continue
+                val action = parsed.replyAction ?: continue
+                val matched = store.findExistingRoom(
+                    detectedRoomKey = parsed.detectedRoomKey,
+                    alternateRoomKeys = parsed.alternateRoomKeys,
+                    isGroupChat = parsed.isGroupChat,
+                    channelKey = parsed.notifChannelKey
+                )
+                RemoteInputCache.putTarget(
+                    action = action,
+                    channelKey = parsed.notifChannelKey,
+                    roomId = matched?.id,
+                    roomKey = matched?.roomKey ?: parsed.detectedRoomKey,
+                    extraRoomNames = listOf(parsed.detectedRoomKey, parsed.safeRoomTitle) + parsed.alternateRoomKeys,
+                    isGroupChat = parsed.isGroupChat
+                )
+                if (!matched?.channelKey.isNullOrBlank() && matched?.channelKey != parsed.notifChannelKey) {
+                    RemoteInputCache.putTarget(
+                        action = action,
+                        channelKey = matched?.channelKey,
+                        roomId = matched?.id,
+                        isGroupChat = parsed.isGroupChat
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to refresh RemoteInputCache from activeNotifications: ${e.message}")
+        }
     }
 
     private fun findReplyAction(notification: Notification): NotificationCompat.Action? {

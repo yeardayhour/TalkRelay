@@ -8,6 +8,10 @@ import java.net.URL
 
 data class BridgeReplyOutcome(
     val action: String,
+    val dispatchId: String?,
+    val roomId: String?,
+    val roomKey: String?,
+    val channelKey: String?,
     val replyText: String?,
     val replyBubbles: List<String>,
     val replyDelayMs: Long,
@@ -17,7 +21,9 @@ data class BridgeReplyOutcome(
 
 data class BridgeOutboxItem(
     val id: String,
+    val roomId: String?,
     val roomKey: String,
+    val channelKey: String?,
     val replyBubbles: List<String>,
     val bubbleIntervalMs: Long,
     val keepNotifRecord: Boolean
@@ -508,6 +514,7 @@ object GeminiReplyService {
 
     fun callTalkRelayBridge(
         roomKey: String,
+        channelKey: String?,
         senderName: String,
         messageText: String,
         isGroupChat: Boolean
@@ -518,8 +525,12 @@ object GeminiReplyService {
             "서버 연동 모드를 사용하려면 local.properties에 TALKRELAY_SERVER_URL과 TALKRELAY_BRIDGE_TOKEN을 설정해 주세요."
         }
 
+        val cleanChannel = channelKey?.trim()?.takeIf { it.isNotEmpty() }
         val payload = JSONObject().apply {
             put("roomKey", roomKey)
+            if (cleanChannel != null) {
+                put("channelKey", cleanChannel)
+            }
             put("senderName", senderName)
             put("messageText", messageText)
             put("isGroupChat", isGroupChat)
@@ -528,8 +539,8 @@ object GeminiReplyService {
         val conn = (URL("$serverUrl/api/kakao/incoming").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             doOutput = true
-            connectTimeout = 10000
-            readTimeout = 20000
+            connectTimeout = 8000
+            readTimeout = 25000
             setRequestProperty("Content-Type", "application/json; charset=UTF-8")
             setRequestProperty("Authorization", "Bearer $token")
         }
@@ -544,6 +555,10 @@ object GeminiReplyService {
             }
             val json = JSONObject(raw)
             val action = json.optString("action", "ignore")
+            val dispatchId = json.optString("dispatchId", "").trim().takeIf { it.isNotEmpty() }
+            val resolvedRoomId = json.optString("roomId", "").trim().takeIf { it.isNotEmpty() }
+            val resolvedRoomKey = json.optString("roomKey", "").trim().takeIf { it.isNotEmpty() }
+            val resolvedChannelKey = json.optString("channelKey", "").trim().takeIf { it.isNotEmpty() }
             val reply = if (json.has("replyText")) json.optString("replyText") else null
             val bubblesJson = json.optJSONArray("replyBubbles")
             val bubbles = if (bubblesJson != null) {
@@ -560,6 +575,10 @@ object GeminiReplyService {
             }
             BridgeReplyOutcome(
                 action = action,
+                dispatchId = dispatchId,
+                roomId = resolvedRoomId,
+                roomKey = resolvedRoomKey,
+                channelKey = resolvedChannelKey,
                 replyText = reply,
                 replyBubbles = bubbles,
                 replyDelayMs = json.optLong("replyDelayMs", 0L),
@@ -578,8 +597,8 @@ object GeminiReplyService {
 
         val conn = (URL("$serverUrl/api/kakao/outbox").openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
-            connectTimeout = 8000
-            readTimeout = 10000
+            connectTimeout = 6000
+            readTimeout = 8000
             setRequestProperty("Authorization", "Bearer $token")
         }
 
@@ -593,6 +612,8 @@ object GeminiReplyService {
                     val id = obj.optString("id", "").trim()
                     val roomKey = obj.optString("roomKey", "").trim()
                     if (id.isEmpty() || roomKey.isEmpty()) continue
+                    val roomId = obj.optString("roomId", "").trim().takeIf { it.isNotEmpty() }
+                    val channelKey = obj.optString("channelKey", "").trim().takeIf { it.isNotEmpty() }
                     val bubblesJson = obj.optJSONArray("replyBubbles")
                     val replyText = obj.optString("replyText", "")
                     val bubbles = if (bubblesJson != null) {
@@ -611,7 +632,9 @@ object GeminiReplyService {
                         add(
                             BridgeOutboxItem(
                                 id = id,
+                                roomId = roomId,
                                 roomKey = roomKey,
+                                channelKey = channelKey,
                                 replyBubbles = bubbles,
                                 bubbleIntervalMs = obj.optLong("bubbleIntervalMs", 1200L),
                                 keepNotifRecord = obj.optBoolean("keepNotifRecord", true)
@@ -625,12 +648,47 @@ object GeminiReplyService {
         }
     }
 
-    fun ackBridgeOutbox(id: String): Boolean {
+    fun ackBridgeDispatch(dispatchId: String, sentCount: Int, errorReason: String? = null): Boolean {
+        val serverUrl = BuildConfig.SERVER_URL.trim().trimEnd('/')
+        val token = BuildConfig.BRIDGE_TOKEN.trim()
+        if (serverUrl.isEmpty() || token.isEmpty() || dispatchId.isBlank()) return false
+
+        val encodedId = java.net.URLEncoder.encode(dispatchId, "UTF-8")
+        val payload = JSONObject().apply {
+            put("sentCount", sentCount)
+            if (!errorReason.isNullOrBlank()) {
+                put("errorReason", errorReason)
+            }
+        }
+        val conn = (URL("$serverUrl/api/kakao/dispatch/$encodedId/ack").openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            connectTimeout = 8000
+            readTimeout = 10000
+            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            setRequestProperty("Authorization", "Bearer $token")
+        }
+
+        return try {
+            conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+            conn.responseCode in 200..299
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    fun ackBridgeOutbox(id: String, sentCount: Int = 1, errorReason: String? = null): Boolean {
         val serverUrl = BuildConfig.SERVER_URL.trim().trimEnd('/')
         val token = BuildConfig.BRIDGE_TOKEN.trim()
         if (serverUrl.isEmpty() || token.isEmpty() || id.isBlank()) return false
 
         val encodedId = java.net.URLEncoder.encode(id, "UTF-8")
+        val payload = JSONObject().apply {
+            put("sentCount", sentCount)
+            if (!errorReason.isNullOrBlank()) {
+                put("errorReason", errorReason)
+            }
+        }
         val conn = (URL("$serverUrl/api/kakao/outbox/$encodedId/ack").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             doOutput = true
@@ -641,7 +699,7 @@ object GeminiReplyService {
         }
 
         return try {
-            conn.outputStream.use { it.write("{}".toByteArray(Charsets.UTF_8)) }
+            conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
             conn.responseCode in 200..299
         } finally {
             conn.disconnect()

@@ -370,6 +370,10 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
   const [importStatus, setImportStatus] = useState<string | null>(null);
   const [extractedStats, setExtractedStats] = useState<ExtractedKakaoStats | null>(null);
   const [extractingMemory, setExtractingMemory] = useState(false);
+  const [importMemoryScope, setImportMemoryScope] = useState<string>('global');
+  const [importScopeMode, setImportScopeMode] = useState<'split_relationship' | 'room_only'>(
+    'split_relationship'
+  );
 
   const [analyzing, setAnalyzing] = useState(false);
   const [refining, setRefining] = useState(false);
@@ -389,6 +393,7 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
 
   // Long-term memory management state
   const [memFilterCategory, setMemFilterCategory] = useState<'all' | MemoryCategory>('all');
+  const [memFilterScope, setMemFilterScope] = useState<string>('all');
   const [memCategory, setMemCategory] = useState<MemoryCategory>('identity');
   const [memScope, setMemScope] = useState<string>('global');
   const [memTitle, setMemTitle] = useState('');
@@ -400,6 +405,7 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
   const [editMemFact, setEditMemFact] = useState('');
   const [editMemKeywords, setEditMemKeywords] = useState('');
   const [editMemCategory, setEditMemCategory] = useState<MemoryCategory>('identity');
+  const [editMemScope, setEditMemScope] = useState<string>('global');
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const fullImportTextRef = useRef<string>('');
@@ -733,6 +739,8 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
           speakerName,
           excerpts,
           styleHint,
+          scope: importMemoryScope,
+          scopeMode: importScopeMode,
         }),
       });
       const data = await res.json();
@@ -832,6 +840,7 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
     try {
       await onUpdateMemory(id, {
         category: editMemCategory,
+        scope: editMemScope,
         title: editMemTitle.trim(),
         fact: editMemFact.trim(),
         keywords: editMemKeywords
@@ -848,10 +857,12 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
 
   const filteredMemories = useMemo(
     () =>
-      memFilterCategory === 'all'
-        ? memories
-        : memories.filter((m) => m.category === memFilterCategory),
-    [memories, memFilterCategory]
+      memories.filter((m) => {
+        const catOk = memFilterCategory === 'all' || m.category === memFilterCategory;
+        const scopeOk = memFilterScope === 'all' || m.scope === memFilterScope;
+        return catOk && scopeOk;
+      }),
+    [memories, memFilterCategory, memFilterScope]
   );
 
   const handleApplyAll = async (profile: ToneProfile) => {
@@ -1056,21 +1067,39 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
                   상대방 메시지 맥락과 키워드에 맞는 항목 최대 14건이 답장 시 자동 주입됩니다.
                 </p>
               </div>
-              <select
-                value={memFilterCategory}
-                onChange={(e) =>
-                  setMemFilterCategory(e.target.value as 'all' | MemoryCategory)
-                }
-                aria-label="기억 분류 필터"
-                className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-800"
-              >
-                <option value="all">전체 분류 ({memories.length})</option>
-                {Object.entries(MEMORY_CATEGORY_META).map(([k, meta]) => (
-                  <option key={k} value={k}>
-                    {meta.label}
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={memFilterScope}
+                  onChange={(e) => setMemFilterScope(e.target.value)}
+                  aria-label="대화방 범위 필터"
+                  className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-800"
+                >
+                  <option value="all">모든 방 범위 ({memories.length})</option>
+                  <option value="global">
+                    전체 공통 ({memories.filter((m) => m.scope === 'global').length})
                   </option>
-                ))}
-              </select>
+                  {rooms.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.displayName} 전용 ({memories.filter((m) => m.scope === r.id).length})
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={memFilterCategory}
+                  onChange={(e) =>
+                    setMemFilterCategory(e.target.value as 'all' | MemoryCategory)
+                  }
+                  aria-label="기억 분류 필터"
+                  className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-800"
+                >
+                  <option value="all">전체 분류 ({memories.length})</option>
+                  {Object.entries(MEMORY_CATEGORY_META).map(([k, meta]) => (
+                    <option key={k} value={k}>
+                      {meta.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
 
             {filteredMemories.length === 0 ? (
@@ -1104,7 +1133,7 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
                     >
                       {editingMemId === mem.id ? (
                         <div className="space-y-2.5">
-                          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                             <select
                               value={editMemCategory}
                               onChange={(e) =>
@@ -1115,6 +1144,19 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
                               {Object.entries(MEMORY_CATEGORY_META).map(([k, meta]) => (
                                 <option key={k} value={k}>
                                   {meta.label}
+                                </option>
+                              ))}
+                            </select>
+                            <select
+                              value={editMemScope}
+                              onChange={(e) => setEditMemScope(e.target.value)}
+                              aria-label="기억 적용 범위"
+                              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+                            >
+                              <option value="global">모든 대화방 공통</option>
+                              {rooms.map((r) => (
+                                <option key={r.id} value={r.id}>
+                                  {r.displayName} 전용
                                 </option>
                               ))}
                             </select>
@@ -1188,6 +1230,7 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
                               onClick={() => {
                                 setEditingMemId(mem.id);
                                 setEditMemCategory(mem.category);
+                                setEditMemScope(mem.scope || 'global');
                                 setEditMemTitle(mem.title);
                                 setEditMemFact(mem.fact);
                                 setEditMemKeywords(mem.keywords.join(', '));
@@ -1380,6 +1423,49 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
                   ))}
                 </div>
               )}
+
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+                <div className="sm:col-span-6">
+                  <label className="mb-1 block text-[11px] font-semibold text-slate-600">
+                    장기 기억 저장 방 범위
+                  </label>
+                  <select
+                    value={importMemoryScope}
+                    onChange={(e) => setImportMemoryScope(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800"
+                  >
+                    <option value="global">모든 방 공통 (내 개인 정보로 저장)</option>
+                    {rooms.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.displayName} 방에 연결
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                {importMemoryScope !== 'global' && (
+                  <div className="sm:col-span-6">
+                    <label className="mb-1 block text-[11px] font-semibold text-slate-600">
+                      분리 방식
+                    </label>
+                    <select
+                      value={importScopeMode}
+                      onChange={(e) =>
+                        setImportScopeMode(
+                          e.target.value as 'split_relationship' | 'room_only'
+                        )
+                      }
+                      className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800"
+                    >
+                      <option value="split_relationship">
+                        개인 취향만 공통 · 관계/근황은 이 방 전용
+                      </option>
+                      <option value="room_only">
+                        추출된 기억 모두 이 방 전용으로 분리 저장
+                      </option>
+                    </select>
+                  </div>
+                )}
+              </div>
 
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
                 <input

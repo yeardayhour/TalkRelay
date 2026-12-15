@@ -579,17 +579,20 @@ class LocalStore(context: Context) :
             .filter { it.isNotEmpty() }
             .distinct()
 
+        val expectedType = if (isGroupChat) "group" else "direct"
+
         fun RoomConfig.hasChannelConflict(): Boolean {
             return cleanChannel != null && !this.channelKey.isNullOrBlank() && this.channelKey != cleanChannel
         }
 
         val matchedWithoutConflict = candidates.firstNotNullOfOrNull { candidate ->
             allRooms.firstOrNull { room ->
-                !room.hasChannelConflict() && (
-                    room.roomKey == candidate ||
-                        room.aliases.any { it.equals(candidate, ignoreCase = false) } ||
-                        room.displayName == candidate
-                    )
+                !room.hasChannelConflict() &&
+                    room.roomType == expectedType && (
+                        room.roomKey == candidate ||
+                            room.aliases.any { it.equals(candidate, ignoreCase = false) } ||
+                            room.displayName == candidate
+                        )
             }
         }
 

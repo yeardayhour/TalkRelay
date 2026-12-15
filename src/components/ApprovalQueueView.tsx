@@ -384,13 +384,17 @@ export const ApprovalQueueView: React.FC<ApprovalQueueViewProps> = ({
                           className={`font-medium ${
                             log.status === 'auto_sent' || log.status === 'approved_sent'
                               ? 'text-emerald-700'
-                              : log.status === 'pending_approval'
+                              : log.status === 'pending_approval' || log.status === 'pending_dispatch'
                                 ? 'text-amber-700'
-                                : 'text-slate-500'
+                                : log.status === 'dispatch_failed'
+                                  ? 'text-red-700'
+                                  : 'text-slate-500'
                           }`}
                         >
                           {log.status === 'auto_sent' && '자동 전송'}
                           {log.status === 'approved_sent' && '승인 전송'}
+                          {log.status === 'pending_dispatch' && '모바일 전송 대기'}
+                          {log.status === 'dispatch_failed' && '모바일 전송 실패'}
                           {log.status === 'pending_approval' && '승인 대기'}
                           {log.status === 'ignored' && '꺼짐(기록)'}
                           {log.status === 'dismissed' && '무시됨'}

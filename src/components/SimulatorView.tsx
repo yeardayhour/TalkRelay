@@ -683,6 +683,10 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                       <span className="mt-1 text-[11px] text-slate-500">
                         {msg.status === 'auto_sent' && isOutgoing && '자동 전송됨'}
                         {msg.status === 'approved_sent' && isOutgoing && '승인 후 전송됨'}
+                        {msg.status === 'pending_dispatch' && isOutgoing && '모바일 전송 대기 중'}
+                        {msg.status === 'dispatch_failed' && isOutgoing && (
+                          <span className="text-red-600 font-medium">모바일 전송 실패</span>
+                        )}
                         {msg.status === 'pending_approval' && '승인 대기함으로 이동됨'}
                         {msg.status === 'ignored' && '미응답 (기억용 저장)'}
                         {msg.status === 'dismissed' && '무시 처리됨'}

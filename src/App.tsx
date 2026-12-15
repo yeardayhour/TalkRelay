@@ -44,8 +44,10 @@ export default function App() {
   const [modalOpen, setModalOpen] = useState(false);
   const [editingRoom, setEditingRoom] = useState<Room | null>(null);
 
-  const loadBootstrap = useCallback(async () => {
-    setLoadError(null);
+  const loadBootstrap = useCallback(async (silent = false) => {
+    if (!silent) {
+      setLoadError(null);
+    }
     try {
       const res = await fetch('api/bootstrap');
       if (!res.ok) {
@@ -64,14 +66,24 @@ export default function App() {
         return data.rooms[0]?.id ?? '';
       });
     } catch (err) {
-      setLoadError(err instanceof Error ? err.message : '네트워크 오류가 발생했습니다.');
+      if (!silent) {
+        setLoadError(err instanceof Error ? err.message : '네트워크 오류가 발생했습니다.');
+      }
     } finally {
-      setLoading(false);
+      if (!silent) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    loadBootstrap();
+    void loadBootstrap(false);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void loadBootstrap(true);
+      }
+    }, 4000);
+    return () => window.clearInterval(timer);
   }, [loadBootstrap]);
 
   const pendingCount = useMemo(
@@ -396,7 +408,7 @@ export default function App() {
             </p>
             <button
               type="button"
-              onClick={loadBootstrap}
+              onClick={() => void loadBootstrap(false)}
               className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800"
             >
               <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />

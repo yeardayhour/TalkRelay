@@ -3,6 +3,8 @@ export type ReplyMode = 'auto' | 'approval' | 'off';
 export type MessageDirection = 'incoming' | 'outgoing';
 export type MessageStatus =
   | 'auto_sent'
+  | 'pending_dispatch'
+  | 'dispatch_failed'
   | 'pending_approval'
   | 'approved_sent'
   | 'dismissed'
@@ -64,6 +66,7 @@ export interface Room {
   bubbleIntervalMs: number;
   keepNotifRecord: boolean;
   triggerKeywords: string[];
+  channelKey?: string | null;
   isActive: boolean;
   createdAt: string;
   updatedAt: string;
@@ -90,6 +93,7 @@ export interface QueueItem {
   roomId: string;
   roomKey: string;
   roomDisplayName: string;
+  channelKey?: string | null;
   incomingMessageId: string;
   senderName: string;
   incomingText: string;
