@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'node:crypto';
 import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -501,7 +502,7 @@ async function processIncomingMessage(params: {
             bubbleIntervalMs: room.bubbleIntervalMs,
             keepNotifRecord: room.keepNotifRecord,
             status: 'in_flight',
-            availableDelayMs: Math.max(8_000, scheduledDelayMs + 10_000),
+            availableDelayMs: Math.max(15_000, scheduledDelayMs + 15_000),
           })
         : null;
 
@@ -1039,6 +1040,66 @@ async function startServer() {
     }
   });
 
+  interface BridgeJobEntry {
+    id: string;
+    status: 'processing' | 'done' | 'error';
+    createdAt: number;
+    completedAt: number | null;
+    polledAfterDone: boolean;
+    dispatchId: string | null;
+    payload: Record<string, unknown> | null;
+    errorStatus?: number;
+    errorMessage?: string;
+  }
+
+  const bridgeJobs = new Map<string, BridgeJobEntry>();
+
+  const pruneBridgeJobs = () => {
+    const cutoff = Date.now() - 5 * 60 * 1000;
+    for (const [jid, job] of bridgeJobs.entries()) {
+      if (job.createdAt < cutoff) {
+        bridgeJobs.delete(jid);
+      }
+    }
+  };
+
+  const formatAndroidBridgeOutcome = (
+    outcome: Awaited<ReturnType<typeof processIncomingMessage>>,
+    fallbackRoomKey: string,
+    fallbackChannelKey: string | null
+  ): Record<string, unknown> => {
+    if (outcome.action === 'reply') {
+      return {
+        action: 'reply',
+        dispatchId: outcome.dispatchId,
+        roomId: outcome.room?.id ?? null,
+        roomKey: outcome.room?.roomKey ?? fallbackRoomKey,
+        channelKey: outcome.room?.channelKey ?? fallbackChannelKey,
+        replyText: outcome.replyBubbles.join('\n'),
+        replyBubbles: outcome.replyBubbles,
+        replyDelayMs: outcome.scheduledDelayMs,
+        bubbleIntervalMs: outcome.bubbleIntervalMs,
+        keepNotifRecord: outcome.keepNotifRecord,
+      };
+    }
+    if (outcome.action === 'queued') {
+      return {
+        action: 'queued',
+        roomId: outcome.room?.id ?? null,
+        roomKey: outcome.room?.roomKey ?? fallbackRoomKey,
+        channelKey: outcome.room?.channelKey ?? fallbackChannelKey,
+        queueId: outcome.queueItem?.id ?? null,
+        downgradeReason: outcome.downgradeReason,
+      };
+    }
+    return {
+      action: outcome.action,
+      roomId: outcome.room?.id ?? null,
+      roomKey: outcome.room?.roomKey ?? fallbackRoomKey,
+      channelKey: outcome.room?.channelKey ?? fallbackChannelKey,
+    };
+  };
+
   // Android NotificationListenerService Webhook Endpoints
   app.post('/api/kakao/incoming', requireAndroidBridgeAuth, async (req, res) => {
     const roomKey = sanitizeString(req.body?.roomKey, 80);
@@ -1046,9 +1107,65 @@ async function startServer() {
     const senderName = sanitizeString(req.body?.senderName, 60) || roomKey;
     const messageText = sanitizeString(req.body?.messageText, 2000);
     const isGroupChat = Boolean(req.body?.isGroupChat);
+    const asyncMode =
+      Boolean(req.body?.asyncMode) || req.headers['x-talkrelay-async'] === '1';
 
     if (!roomKey || !messageText) {
       res.status(400).json({ error: 'roomKey and messageText are required.' });
+      return;
+    }
+
+    if (asyncMode) {
+      pruneBridgeJobs();
+      const jobId = `job_${crypto.randomUUID().slice(0, 12)}`;
+      const job: BridgeJobEntry = {
+        id: jobId,
+        status: 'processing',
+        createdAt: Date.now(),
+        completedAt: null,
+        polledAfterDone: false,
+        dispatchId: null,
+        payload: null,
+      };
+      bridgeJobs.set(jobId, job);
+
+      res.status(202).json({
+        action: 'processing',
+        status: 'processing',
+        jobId,
+        pollAfterMs: 650,
+      });
+
+      void processIncomingMessage({
+        roomKey,
+        channelKey,
+        senderName,
+        messageText,
+        isGroupChat,
+        source: 'android',
+      })
+        .then((outcome) => {
+          job.status = 'done';
+          job.completedAt = Date.now();
+          job.dispatchId = outcome.action === 'reply' ? (outcome.dispatchId ?? null) : null;
+          job.payload = formatAndroidBridgeOutcome(outcome, roomKey, channelKey);
+
+          if (job.dispatchId && !job.polledAfterDone) {
+            const targetDispatchId = job.dispatchId;
+            setTimeout(() => {
+              if (!job.polledAfterDone) {
+                markBridgeDispatchQueuedFallback(targetDispatchId);
+              }
+            }, 6000);
+          }
+        })
+        .catch((err) => {
+          const formatted = formatGeminiError(err);
+          job.status = 'error';
+          job.completedAt = Date.now();
+          job.errorStatus = formatted.status;
+          job.errorMessage = formatted.message;
+        });
       return;
     }
 
@@ -1074,18 +1191,7 @@ async function startServer() {
           markBridgeDispatchQueuedFallback(outcome.dispatchId);
           return;
         }
-        res.json({
-          action: 'reply',
-          dispatchId: outcome.dispatchId,
-          roomId: outcome.room?.id ?? null,
-          roomKey: outcome.room?.roomKey ?? roomKey,
-          channelKey: outcome.room?.channelKey ?? channelKey,
-          replyText: outcome.replyBubbles.join('\n'),
-          replyBubbles: outcome.replyBubbles,
-          replyDelayMs: outcome.scheduledDelayMs,
-          bubbleIntervalMs: outcome.bubbleIntervalMs,
-          keepNotifRecord: outcome.keepNotifRecord,
-        });
+        res.json(formatAndroidBridgeOutcome(outcome, roomKey, channelKey));
         return;
       }
 
@@ -1093,24 +1199,7 @@ async function startServer() {
         return;
       }
 
-      if (outcome.action === 'queued') {
-        res.json({
-          action: 'queued',
-          roomId: outcome.room?.id ?? null,
-          roomKey: outcome.room?.roomKey ?? roomKey,
-          channelKey: outcome.room?.channelKey ?? channelKey,
-          queueId: outcome.queueItem?.id ?? null,
-          downgradeReason: outcome.downgradeReason,
-        });
-        return;
-      }
-
-      res.json({
-        action: outcome.action,
-        roomId: outcome.room?.id ?? null,
-        roomKey: outcome.room?.roomKey ?? roomKey,
-        channelKey: outcome.room?.channelKey ?? channelKey,
-      });
+      res.json(formatAndroidBridgeOutcome(outcome, roomKey, channelKey));
     } catch (err) {
       if (clientDisconnected || req.destroyed || res.closed) {
         return;
@@ -1118,6 +1207,36 @@ async function startServer() {
       const formatted = formatGeminiError(err);
       res.status(formatted.status).json({ error: formatted.message });
     }
+  });
+
+  app.get('/api/kakao/jobs/:jobId', requireAndroidBridgeAuth, (req, res) => {
+    const jobId = sanitizeString(req.params.jobId, 64);
+    const job = bridgeJobs.get(jobId);
+    if (!job) {
+      res.status(404).json({ error: '처리 작업을 찾을 수 없습니다.' });
+      return;
+    }
+    if (job.status === 'processing') {
+      res.json({
+        status: 'processing',
+        action: 'processing',
+        jobId: job.id,
+        pollAfterMs: 650,
+      });
+      return;
+    }
+    if (job.status === 'error') {
+      res.status(job.errorStatus || 500).json({
+        status: 'error',
+        error: job.errorMessage || '브릿지 답장 생성 중 오류가 발생했습니다.',
+      });
+      return;
+    }
+    job.polledAfterDone = true;
+    res.json({
+      status: 'done',
+      ...(job.payload || { action: 'ignore' }),
+    });
   });
 
   app.post('/api/kakao/dispatch/:id/ack', requireAndroidBridgeAuth, (req, res) => {

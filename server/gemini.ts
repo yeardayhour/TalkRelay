@@ -173,6 +173,31 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label = 'Timeout'): Pro
   });
 }
 
+const modelCooldownUntil = new Map<string, number>();
+
+function isModelInCooldown(model: string): boolean {
+  const until = modelCooldownUntil.get(model);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    modelCooldownUntil.delete(model);
+    return false;
+  }
+  return true;
+}
+
+function recordModelTransientFailure(model: string, err: unknown): void {
+  const status =
+    (err as { status?: number; statusCode?: number } | null)?.status ??
+    (err as { statusCode?: number } | null)?.statusCode;
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  if (status === 429 || msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
+    // Rate/quota exhausted: avoid waiting 7-9s on every incoming message
+    modelCooldownUntil.set(model, Date.now() + 5 * 60 * 1000);
+  } else {
+    modelCooldownUntil.set(model, Date.now() + 45 * 1000);
+  }
+}
+
 async function runInteractionWithFallback(
   ai: GoogleGenAI,
   params: {
@@ -185,8 +210,8 @@ async function runInteractionWithFallback(
     thinkingLevel?: 'low' | 'medium';
   }
 ): Promise<{ text: string; modelUsed: string }> {
-  const primaryTimeoutMs = params.primaryTimeoutMs ?? 9000;
-  const fallbackTimeoutMs = params.fallbackTimeoutMs ?? 9000;
+  const primaryTimeoutMs = params.primaryTimeoutMs ?? 7500;
+  const fallbackTimeoutMs = params.fallbackTimeoutMs ?? 6500;
 
   const responseFormat = params.schema
     ? {
@@ -196,7 +221,10 @@ async function runInteractionWithFallback(
       }
     : undefined;
 
-  if (params.preferFastModel) {
+  let triedFastAlready = false;
+
+  if (params.preferFastModel || isModelInCooldown(MODEL_NAME)) {
+    triedFastAlready = true;
     try {
       const fastInteraction = await withTimeout(
         ai.interactions.create({
@@ -206,7 +234,7 @@ async function runInteractionWithFallback(
           ...(responseFormat ? { response_format: responseFormat } : {}),
           store: false,
         }),
-        Math.min(7000, fallbackTimeoutMs),
+        Math.min(6000, fallbackTimeoutMs),
         'Fast model interaction'
       );
       return {
@@ -214,7 +242,7 @@ async function runInteractionWithFallback(
         modelUsed: FALLBACK_MODEL_NAME,
       };
     } catch (err) {
-      if (!isTransientHighDemandError(err)) {
+      if (!isTransientHighDemandError(err) || isModelInCooldown(MODEL_NAME)) {
         throw err;
       }
     }
@@ -241,6 +269,10 @@ async function runInteractionWithFallback(
     };
   } catch (err) {
     if (!isTransientHighDemandError(err)) {
+      throw err;
+    }
+    recordModelTransientFailure(MODEL_NAME, err);
+    if (triedFastAlready) {
       throw err;
     }
     const fallbackInteraction = await withTimeout(
@@ -597,8 +629,8 @@ async function selectRelevantPairsSemantic(params: {
   const embeddings = await getOrComputeEmbeddings(
     params.ai,
     [queryContext, ...pairEmbedTexts],
-    48,
-    3200
+    24,
+    1800
   );
   const queryVec = embeddings.get(queryContext);
   const usedSemantic = Boolean(queryVec && embeddings.size > 1);
@@ -650,6 +682,8 @@ async function selectRelevantPairsSemantic(params: {
   };
 }
 
+const styleCentroidCache = new Map<string, number[]>();
+
 async function computeUserStyleCentroid(params: {
   ai: GoogleGenAI;
   sampleMessages: string[];
@@ -675,7 +709,11 @@ async function computeUserStyleCentroid(params: {
   const distinct = Array.from(new Set(pool)).slice(0, 72);
   if (distinct.length < 4) return null;
 
-  const embeddings = await getOrComputeEmbeddings(params.ai, distinct, 36, 2600);
+  const cacheKey = crypto.createHash('sha256').update(distinct.join('\n')).digest('hex');
+  const cachedCentroid = styleCentroidCache.get(cacheKey);
+  if (cachedCentroid) return cachedCentroid;
+
+  const embeddings = await getOrComputeEmbeddings(params.ai, distinct, 24, 1800);
   const vectors = Array.from(embeddings.values());
   if (vectors.length < 3) return null;
 
@@ -696,6 +734,10 @@ async function computeUserStyleCentroid(params: {
   if (norm === 0) return null;
   for (let i = 0; i < dim; i++) {
     avg[i] /= norm;
+  }
+  if (vectors.length >= Math.min(distinct.length, 16)) {
+    if (styleCentroidCache.size > 40) styleCentroidCache.clear();
+    styleCentroidCache.set(cacheKey, avg);
   }
   return avg;
 }
@@ -750,8 +792,8 @@ async function selectRelevantMemoriesStrict(params: {
   const embeddings = await getOrComputeEmbeddings(
     params.ai,
     [semanticQuery, ...memTexts],
-    40,
-    2800
+    24,
+    1800
   );
   const queryVec = embeddings.get(semanticQuery);
   const usedSemantic = Boolean(queryVec && embeddings.size > 1);
@@ -1293,7 +1335,7 @@ async function rerankStyleCandidates(params: {
   );
   const candEmbeddings =
     params.styleCentroid || rejectedStrings.length > 0
-      ? await getOrComputeEmbeddings(params.ai, textsToEmbed, 16, 2000)
+      ? await getOrComputeEmbeddings(params.ai, textsToEmbed, 12, 1400)
       : new Map<string, number[]>();
 
   const scored = normalized.map((cand) => {
@@ -1423,14 +1465,15 @@ async function runTwoStageStyleReplyPipeline(params: {
   modelUsed: string;
   insights: ReplyInsights;
 }> {
+  const pipelineStartedAt = Date.now();
   const recentOutgoingTurns = extractRecentOutgoingTurns(params.contextMessages, 6);
   const dna = computeStyleDna(params.sampleMessages, params.conversationPairs);
   const recentContextLines = params.contextMessages
     .slice(-3)
     .map((m) => `${m.direction === 'outgoing' ? '나' : m.senderName}: ${m.content}`);
 
-  // Run embedding retrievals & style centroid in parallel so OCI 2-core latency stays minimal
-  const [pairSelection, memorySelection, styleCentroid] = await Promise.all([
+  // Start style pair retrieval & centroid in background while only blocking Stage 1 on memory retrieval
+  const pairSelectionPromise =
     params.conversationPairs.length > 0
       ? selectRelevantPairsSemantic({
           ai: params.ai,
@@ -1444,22 +1487,23 @@ async function runTwoStageStyleReplyPipeline(params: {
           selected: [] as ToneConversationPair[],
           antiExamples: [] as ToneConversationPair[],
           method: 'lexical' as const,
-        }),
-    selectRelevantMemoriesStrict({
-      ai: params.ai,
-      memories: params.memories,
-      roomId: params.roomId,
-      incomingText: params.incomingText,
-      contextMessages: params.contextMessages,
-      incomingSender: params.incomingSender,
-      roomLabel: params.roomDisplayName,
-    }),
-    computeUserStyleCentroid({
-      ai: params.ai,
-      sampleMessages: params.sampleMessages,
-      pairs: params.conversationPairs,
-    }),
-  ]);
+        });
+
+  const styleCentroidPromise = computeUserStyleCentroid({
+    ai: params.ai,
+    sampleMessages: params.sampleMessages,
+    pairs: params.conversationPairs,
+  });
+
+  const memorySelection = await selectRelevantMemoriesStrict({
+    ai: params.ai,
+    memories: params.memories,
+    roomId: params.roomId,
+    incomingText: params.incomingText,
+    contextMessages: params.contextMessages,
+    incomingSender: params.incomingSender,
+    roomLabel: params.roomDisplayName,
+  });
 
   const hasTrainedTone =
     params.sampleMessages.length >= 2 ||
@@ -1520,11 +1564,17 @@ async function runTwoStageStyleReplyPipeline(params: {
     systemInstruction: plannerSys,
     schema: STAGE1_CONTENT_PLANNER_SCHEMA,
     preferFastModel: true,
-    primaryTimeoutMs: 7000,
-    fallbackTimeoutMs: 7000,
+    primaryTimeoutMs: 4800,
+    fallbackTimeoutMs: 4800,
   });
 
   const plan = parseStage1Plan(stage1Raw.text, params.incomingText);
+
+  // Now collect Stage 2 retrieval results (most/all already finished during Stage 1)
+  const [pairSelection, styleCentroid] = await Promise.all([
+    pairSelectionPromise,
+    styleCentroidPromise,
+  ]);
 
   // =========================================================================
   // STAGE 2: Pure Style Translator & 4-Candidate Generator (Zero memory/AI noise)
@@ -1608,8 +1658,8 @@ async function runTwoStageStyleReplyPipeline(params: {
     systemInstruction: buildStage2Sys(),
     schema: STAGE2_STYLE_CANDIDATES_SCHEMA,
     thinkingLevel: 'low',
-    primaryTimeoutMs: 9000,
-    fallbackTimeoutMs: 9000,
+    primaryTimeoutMs: 7500,
+    fallbackTimeoutMs: 6000,
   });
 
   if (!stage2Raw.text) {
@@ -1641,8 +1691,11 @@ async function runTwoStageStyleReplyPipeline(params: {
 
   let replyBubbles = ranked.bestBubbles;
 
-  // Safety rescue if even the top-ranked candidate triggered a hard defect
-  if (replyBubbles.length === 0 || ranked.hardIssue) {
+  // Safety rescue if even the top-ranked candidate triggered a hard defect (time-budgeted)
+  if (
+    (replyBubbles.length === 0 || ranked.hardIssue) &&
+    Date.now() - pipelineStartedAt < 9500
+  ) {
     const rescueIssue = ranked.hardIssue || '더 자연스러운 내 카톡 말투로 4개 후보를 다시 생성하세요.';
     const rescueRaw = await runInteractionWithFallback(params.ai, {
       input:
@@ -1651,9 +1704,9 @@ async function runTwoStageStyleReplyPipeline(params: {
       systemInstruction: buildStage2Sys(rescueIssue),
       schema: STAGE2_STYLE_CANDIDATES_SCHEMA,
       preferFastModel: true,
-      fallbackTimeoutMs: 7000,
-    });
-    if (rescueRaw.text) {
+      fallbackTimeoutMs: 4500,
+    }).catch(() => null);
+    if (rescueRaw?.text) {
       const rescueCandidates = parseStyleCandidates(rescueRaw.text);
       if (rescueCandidates.length > 0) {
         const reRanked = await rerankStyleCandidates({

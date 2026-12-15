@@ -574,14 +574,16 @@ class KakaoNotificationListener : NotificationListenerService() {
                     if (sentBubbles.isNotEmpty()) {
                         store.appendNotifDebug("✅ 브릿지 카톡 전송 완료 ($labelName, ${sentBubbles.size}개, 서버 ${serverElapsedMs}ms)")
                         if (outcome.keepNotifRecord && store.isKeepNotifRecordGlobal()) {
-                            ApprovalNotificationHelper.showAutoReplyHistoryNotification(
-                                context = this@KakaoNotificationListener,
-                                roomId = outcome.roomId ?: matchedExisting?.id ?: bridgeRoomKey,
-                                roomDisplayName = labelName,
-                                senderName = latestMsg.senderName,
-                                incomingLines = drained.map { it.text },
-                                sentBubbles = sentBubbles
-                            )
+                            runCatching {
+                                ApprovalNotificationHelper.showAutoReplyHistoryNotification(
+                                    context = this@KakaoNotificationListener,
+                                    roomId = outcome.roomId ?: matchedExisting?.id ?: bridgeRoomKey,
+                                    roomDisplayName = labelName,
+                                    senderName = latestMsg.senderName,
+                                    incomingLines = drained.map { it.text },
+                                    sentBubbles = sentBubbles
+                                )
+                            }
                         }
                     } else {
                         store.appendNotifDebug("❌ 모바일 카톡 전송 실패 ($labelName): $errMsg")
@@ -592,7 +594,11 @@ class KakaoNotificationListener : NotificationListenerService() {
                 // Debounced by a newer consecutive message in the same room before HTTP request started
             } catch (e: Exception) {
                 Log.e(TAG, "Bridge error", e)
-                store.appendNotifDebug("❌ 브릿지 오류: ${e.message ?: "알 수 없는 오류"} (아웃박스로 재시도 대기)")
+                val errSummary = listOfNotNull(
+                    e.javaClass.simpleName.takeIf { it.isNotBlank() },
+                    e.message?.takeIf { it.isNotBlank() }
+                ).joinToString(": ").ifBlank { "알 수 없는 오류" }
+                store.appendNotifDebug("❌ 브릿지 오류: $errSummary (아웃박스로 재시도 대기)")
                 notifyUiUpdated()
             } finally {
                 if (markedInFlight) {

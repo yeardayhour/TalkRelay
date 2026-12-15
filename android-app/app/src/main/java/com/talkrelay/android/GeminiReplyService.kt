@@ -3,8 +3,10 @@ package com.talkrelay.android
 import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 
 data class BridgeReplyOutcome(
     val action: String,
@@ -534,18 +536,22 @@ object GeminiReplyService {
             put("senderName", senderName)
             put("messageText", messageText)
             put("isGroupChat", isGroupChat)
+            put("asyncMode", true)
         }
 
         val conn = (URL("$serverUrl/api/kakao/incoming").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             doOutput = true
             connectTimeout = 8000
-            readTimeout = 25000
+            readTimeout = 35000
             setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            setRequestProperty("Accept", "application/json")
             setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("X-TalkRelay-Async", "1")
+            setRequestProperty("Connection", "close")
         }
 
-        return try {
+        val initialJson = try {
             conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
@@ -553,41 +559,109 @@ object GeminiReplyService {
             if (code !in 200..299) {
                 throw IllegalStateException("브릿지 서버 오류 ($code): $raw")
             }
-            val json = JSONObject(raw)
-            val action = json.optString("action", "ignore")
-            val dispatchId = json.optString("dispatchId", "").trim().takeIf { it.isNotEmpty() }
-            val resolvedRoomId = json.optString("roomId", "").trim().takeIf { it.isNotEmpty() }
-            val resolvedRoomKey = json.optString("roomKey", "").trim().takeIf { it.isNotEmpty() }
-            val resolvedChannelKey = json.optString("channelKey", "").trim().takeIf { it.isNotEmpty() }
-            val reply = if (json.has("replyText")) json.optString("replyText") else null
-            val bubblesJson = json.optJSONArray("replyBubbles")
-            val bubbles = if (bubblesJson != null) {
-                buildList {
-                    for (i in 0 until bubblesJson.length()) {
-                        val b = bubblesJson.optString(i, "").trim()
-                        if (b.isNotEmpty()) add(b)
-                    }
-                }
-            } else if (!reply.isNullOrBlank()) {
-                parseReplyBubbles(reply, true)
-            } else {
-                emptyList()
-            }
-            BridgeReplyOutcome(
-                action = action,
-                dispatchId = dispatchId,
-                roomId = resolvedRoomId,
-                roomKey = resolvedRoomKey,
-                channelKey = resolvedChannelKey,
-                replyText = reply,
-                replyBubbles = bubbles,
-                replyDelayMs = json.optLong("replyDelayMs", 0L),
-                bubbleIntervalMs = json.optLong("bubbleIntervalMs", 1200L),
-                keepNotifRecord = json.optBoolean("keepNotifRecord", true)
-            )
+            JSONObject(raw)
         } finally {
             conn.disconnect()
         }
+
+        val finalJson = if (initialJson.optString("action") == "processing") {
+            val jobId = initialJson.optString("jobId", "").trim()
+            val pollAfterMs = initialJson.optLong("pollAfterMs", 650L).coerceIn(400L, 1500L)
+            if (jobId.isNotEmpty()) {
+                pollBridgeJob(serverUrl, token, jobId, pollAfterMs)
+            } else {
+                initialJson
+            }
+        } else {
+            initialJson
+        }
+
+        return parseBridgeOutcomeJson(finalJson)
+    }
+
+    private fun pollBridgeJob(
+        serverUrl: String,
+        token: String,
+        jobId: String,
+        pollIntervalMs: Long
+    ): JSONObject {
+        val encodedId = URLEncoder.encode(jobId, "UTF-8")
+        val deadlineMs = System.currentTimeMillis() + 45_000L
+        var consecutiveErrors = 0
+
+        Thread.sleep(pollIntervalMs)
+
+        while (System.currentTimeMillis() < deadlineMs) {
+            val conn = (URL("$serverUrl/api/kakao/jobs/$encodedId").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 8000
+                readTimeout = 8000
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("Authorization", "Bearer $token")
+                setRequestProperty("Connection", "close")
+            }
+
+            try {
+                val code = conn.responseCode
+                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                val raw = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                if (code !in 200..299) {
+                    throw IllegalStateException("브릿지 서버 오류 ($code): $raw")
+                }
+                val json = JSONObject(raw)
+                consecutiveErrors = 0
+                val status = json.optString("status", "")
+                val action = json.optString("action", "")
+                if (status != "processing" && action != "processing") {
+                    return json
+                }
+            } catch (e: IOException) {
+                consecutiveErrors++
+                if (consecutiveErrors >= 4) {
+                    throw e
+                }
+            } finally {
+                conn.disconnect()
+            }
+
+            Thread.sleep(pollIntervalMs)
+        }
+
+        throw IllegalStateException("브릿지 응답 대기 시간이 초과되었습니다.")
+    }
+
+    private fun parseBridgeOutcomeJson(json: JSONObject): BridgeReplyOutcome {
+        val action = json.optString("action", "ignore")
+        val dispatchId = json.optString("dispatchId", "").trim().takeIf { it.isNotEmpty() }
+        val resolvedRoomId = json.optString("roomId", "").trim().takeIf { it.isNotEmpty() }
+        val resolvedRoomKey = json.optString("roomKey", "").trim().takeIf { it.isNotEmpty() }
+        val resolvedChannelKey = json.optString("channelKey", "").trim().takeIf { it.isNotEmpty() }
+        val reply = if (json.has("replyText")) json.optString("replyText") else null
+        val bubblesJson = json.optJSONArray("replyBubbles")
+        val bubbles = if (bubblesJson != null) {
+            buildList {
+                for (i in 0 until bubblesJson.length()) {
+                    val b = bubblesJson.optString(i, "").trim()
+                    if (b.isNotEmpty()) add(b)
+                }
+            }
+        } else if (!reply.isNullOrBlank()) {
+            parseReplyBubbles(reply, true)
+        } else {
+            emptyList()
+        }
+        return BridgeReplyOutcome(
+            action = action,
+            dispatchId = dispatchId,
+            roomId = resolvedRoomId,
+            roomKey = resolvedRoomKey,
+            channelKey = resolvedChannelKey,
+            replyText = reply,
+            replyBubbles = bubbles,
+            replyDelayMs = json.optLong("replyDelayMs", 0L),
+            bubbleIntervalMs = json.optLong("bubbleIntervalMs", 1200L),
+            keepNotifRecord = json.optBoolean("keepNotifRecord", true)
+        )
     }
 
     fun fetchBridgeOutbox(): List<BridgeOutboxItem> {
@@ -600,6 +674,7 @@ object GeminiReplyService {
             connectTimeout = 6000
             readTimeout = 8000
             setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Connection", "close")
         }
 
         return try {
@@ -653,7 +728,7 @@ object GeminiReplyService {
         val token = BuildConfig.BRIDGE_TOKEN.trim()
         if (serverUrl.isEmpty() || token.isEmpty() || dispatchId.isBlank()) return false
 
-        val encodedId = java.net.URLEncoder.encode(dispatchId, "UTF-8")
+        val encodedId = URLEncoder.encode(dispatchId, "UTF-8")
         val payload = JSONObject().apply {
             put("sentCount", sentCount)
             if (!errorReason.isNullOrBlank()) {
@@ -667,6 +742,7 @@ object GeminiReplyService {
             readTimeout = 10000
             setRequestProperty("Content-Type", "application/json; charset=UTF-8")
             setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Connection", "close")
         }
 
         return try {
@@ -682,7 +758,7 @@ object GeminiReplyService {
         val token = BuildConfig.BRIDGE_TOKEN.trim()
         if (serverUrl.isEmpty() || token.isEmpty() || id.isBlank()) return false
 
-        val encodedId = java.net.URLEncoder.encode(id, "UTF-8")
+        val encodedId = URLEncoder.encode(id, "UTF-8")
         val payload = JSONObject().apply {
             put("sentCount", sentCount)
             if (!errorReason.isNullOrBlank()) {
@@ -696,6 +772,7 @@ object GeminiReplyService {
             readTimeout = 10000
             setRequestProperty("Content-Type", "application/json; charset=UTF-8")
             setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Connection", "close")
         }
 
         return try {
