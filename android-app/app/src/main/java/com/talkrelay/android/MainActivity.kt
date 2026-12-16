@@ -67,6 +67,7 @@ class MainActivity : AppCompatActivity() {
     private var toneSamplesDraft: String = ""
     private var toneSummaryDraft: String = ""
     private var toneIsDefaultDraft: Boolean = true
+    private var toneTypoLevelDraft: String = "none"
 
     private val updateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -255,6 +256,7 @@ class MainActivity : AppCompatActivity() {
         toneSamplesDraft = profile.sampleMessages.joinToString("\n")
         toneSummaryDraft = profile.styleSummary
         toneIsDefaultDraft = profile.isDefault
+        toneTypoLevelDraft = profile.typoLevel
     }
 
     private fun updatePowerBannerUi() {
@@ -545,6 +547,7 @@ class MainActivity : AppCompatActivity() {
             toneSamplesDraft = ""
             toneSummaryDraft = ""
             toneIsDefaultDraft = tones.isEmpty()
+            toneTypoLevelDraft = "none"
             renderCurrentTab()
         }
         listHeaderRow.addView(listTitle)
@@ -589,6 +592,7 @@ class MainActivity : AppCompatActivity() {
                         toneNameDraft = "내 평소 말투"
                         toneSamplesDraft = ""
                         toneSummaryDraft = ""
+                        toneTypoLevelDraft = "none"
                     }
                     renderCurrentTab()
                 }
@@ -653,12 +657,54 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(8), 0, dp(8))
         }
 
+        val typoGroup = RadioGroup(this).apply {
+            orientation = RadioGroup.VERTICAL
+            setPadding(0, dp(2), 0, dp(8))
+        }
+        val typoNoneRadio = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = "사용 안 함 (정확한 맞춤법)"
+            textSize = 13f
+            setTextColor(Color.parseColor("#334155"))
+        }
+        val typoSubtleRadio = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = "가끔 손가락 오타 허용 (권장 · 예: 햇어, 답볂랫어요)"
+            textSize = 13f
+            setTextColor(Color.parseColor("#334155"))
+        }
+        val typoNaturalRadio = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = "자주 급한 타자 오타 허용"
+            textSize = 13f
+            setTextColor(Color.parseColor("#334155"))
+        }
+        typoGroup.addView(typoNoneRadio)
+        typoGroup.addView(typoSubtleRadio)
+        typoGroup.addView(typoNaturalRadio)
+        typoGroup.check(
+            when (toneTypoLevelDraft) {
+                "subtle" -> typoSubtleRadio.id
+                "natural" -> typoNaturalRadio.id
+                else -> typoNoneRadio.id
+            }
+        )
+        typoGroup.setOnCheckedChangeListener { _, checkedId ->
+            toneTypoLevelDraft = when (checkedId) {
+                typoSubtleRadio.id -> "subtle"
+                typoNaturalRadio.id -> "natural"
+                else -> "none"
+            }
+        }
+
         editorCard.addView(makeLabel("말투 이름"))
         editorCard.addView(nameInput)
         editorCard.addView(makeLabel("내 실제 카톡 문장 샘플 (2줄 이상)"))
         editorCard.addView(samplesInput)
         editorCard.addView(makeLabel("AI 말투 복제 지침"))
         editorCard.addView(summaryInput)
+        editorCard.addView(makeLabel("손가락 오타·실수 시뮬레이션"))
+        editorCard.addView(typoGroup)
         editorCard.addView(defaultCheck)
 
         val btnRow = LinearLayout(this).apply {
@@ -719,7 +765,8 @@ class MainActivity : AppCompatActivity() {
                 sampleMessages = lines,
                 styleSummary = summary,
                 isDefault = defaultCheck.isChecked,
-                updatedAt = System.currentTimeMillis()
+                updatedAt = System.currentTimeMillis(),
+                typoLevel = toneTypoLevelDraft
             )
             store.saveToneProfile(saved)
             loadToneIntoDraft(saved)

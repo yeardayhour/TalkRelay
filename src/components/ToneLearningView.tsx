@@ -32,6 +32,7 @@ import {
   type ToneConversationPair,
   type ToneProfile,
   type ToneSettings,
+  type TypoLevel,
 } from '../types.ts';
 
 interface ToneLearningViewProps {
@@ -427,7 +428,7 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
     setSamplesText(profile.sampleMessages.join('\n'));
     setConversationPairs(profile.conversationPairs || []);
     setStyleSummary(profile.styleSummary);
-    setSettings(profile.settings ?? { ...DEFAULT_TONE_SETTINGS });
+    setSettings({ ...DEFAULT_TONE_SETTINGS, ...(profile.settings ?? {}) });
     setIsDefault(profile.isDefault);
     setTraits(null);
     setExtractedStats(null);
@@ -1745,7 +1746,7 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
 
             {/* Balance Controls */}
             <div className="grid grid-cols-1 gap-3 rounded-xl border border-slate-200 bg-slate-50 p-3.5">
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
                   <label className="mb-1 block text-[11px] font-semibold text-slate-700">
                     욕설·비속어 강도
@@ -1805,7 +1806,33 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
                     <option value="frequent">자주</option>
                   </select>
                 </div>
+
+                <div>
+                  <label className="mb-1 block text-[11px] font-semibold text-slate-700">
+                    손가락 오타·실수 허용
+                  </label>
+                  <select
+                    value={settings.typoLevel}
+                    onChange={(e) =>
+                      setSettings((s) => ({
+                        ...s,
+                        typoLevel: e.target.value as TypoLevel,
+                      }))
+                    }
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900"
+                  >
+                    <option value="none">사용 안 함</option>
+                    <option value="subtle">가끔 손가락 오타 (권장)</option>
+                    <option value="natural">자주 급한 타자 오타</option>
+                  </select>
+                </div>
               </div>
+
+              {settings.typoLevel !== 'none' && (
+                <p className="text-[11px] leading-relaxed text-slate-500">
+                  모바일 2벌식 받침 흘림·쌍시옷 생략(예: &ldquo;답변했어요&rdquo; → &ldquo;답볂랫어요&rdquo;, &ldquo;했어&rdquo; → &ldquo;햇어&rdquo;)을 자연스럽게 섞습니다. 직장·격식 방이나 숫자·짧은 추임새에는 자동 제외됩니다.
+                </p>
+              )}
 
               <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-800">
                 <input

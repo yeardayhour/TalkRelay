@@ -1749,6 +1749,12 @@ async function startServer() {
         typeof obj.antiRepetition === 'boolean'
           ? obj.antiRepetition
           : DEFAULT_TONE_SETTINGS.antiRepetition,
+      typoLevel:
+        obj.typoLevel === 'none' ||
+        obj.typoLevel === 'subtle' ||
+        obj.typoLevel === 'natural'
+          ? obj.typoLevel
+          : DEFAULT_TONE_SETTINGS.typoLevel,
     };
   };
 

@@ -17,7 +17,8 @@ data class ToneProfileConfig(
     val sampleMessages: List<String>,
     val styleSummary: String,
     val isDefault: Boolean,
-    val updatedAt: Long
+    val updatedAt: Long,
+    val typoLevel: String = "none"
 )
 
 data class RoomConfig(
@@ -73,7 +74,7 @@ data class RecentNotifRoom(
 )
 
 class LocalStore(context: Context) :
-    SQLiteOpenHelper(context.applicationContext, "talkrelay_local.db", null, 5) {
+    SQLiteOpenHelper(context.applicationContext, "talkrelay_local.db", null, 6) {
 
     companion object {
         private const val PREFS_NAME = "talkrelay_prefs"
@@ -138,7 +139,8 @@ class LocalStore(context: Context) :
                 sample_messages_json TEXT NOT NULL,
                 style_summary TEXT NOT NULL,
                 is_default INTEGER NOT NULL DEFAULT 0,
-                updated_at INTEGER NOT NULL
+                updated_at INTEGER NOT NULL,
+                typo_level TEXT NOT NULL DEFAULT 'none'
             )
             """.trimIndent()
         )
@@ -204,6 +206,9 @@ class LocalStore(context: Context) :
             db.execSQL("ALTER TABLE rooms ADD COLUMN bubble_interval_ms INTEGER NOT NULL DEFAULT 1200")
             db.execSQL("ALTER TABLE rooms ADD COLUMN keep_notif_record INTEGER NOT NULL DEFAULT 1")
             db.execSQL("ALTER TABLE rooms ADD COLUMN trigger_keywords_json TEXT NOT NULL DEFAULT '[]'")
+        }
+        if (oldVersion < 6) {
+            db.execSQL("ALTER TABLE tone_profiles ADD COLUMN typo_level TEXT NOT NULL DEFAULT 'none'")
         }
     }
 
@@ -501,6 +506,7 @@ class LocalStore(context: Context) :
             put("style_summary", profile.styleSummary)
             put("is_default", if (profile.isDefault) 1 else 0)
             put("updated_at", profile.updatedAt)
+            put("typo_level", profile.typoLevel)
         }
         db.insertWithOnConflict("tone_profiles", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
@@ -937,7 +943,8 @@ class LocalStore(context: Context) :
             sampleMessages = samples,
             styleSummary = c.getString(3) ?: "",
             isDefault = c.getInt(4) == 1,
-            updatedAt = c.getLong(5)
+            updatedAt = c.getLong(5),
+            typoLevel = if (c.columnCount > 6 && !c.isNull(6)) (c.getString(6) ?: "none") else "none"
         )
     }
 

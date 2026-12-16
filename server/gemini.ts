@@ -12,6 +12,7 @@ import {
   type ToneConversationPair,
   type ToneProfile,
   type ToneSettings,
+  type TypoLevel,
 } from '../src/types.ts';
 
 const MODEL_NAME = 'gemini-4-hydrogen';
@@ -129,6 +130,9 @@ const AI_SLOP_PATTERNS = [
   /화이팅[!]+/,
   /무슨\s*일\s*있어\?$/,
   /무슨\s*뜻이야/,
+  /누구\s*말하는\s*거/,
+  /누구를\s*말하는/,
+  /갑자기\s*누구/,
   /흥미롭네/,
   /궁금하네/,
   /어떻게\s*생각해/,
@@ -564,6 +568,8 @@ export interface StyleDna {
   ellipsisRatePct: number;
   trailingConsonantRatePct: number;
   noSpaceRatePct: number;
+  hurriedSpellingRatePct: number;
+  hurriedSpellingExamples: string[];
   topEndings: string[];
   topShortReactions: string[];
   topSignatureTokens: string[];
@@ -700,6 +706,12 @@ export function computeStyleDna(
     .slice(0, 12)
     .map(([tok]) => tok);
 
+  const HURRIED_SPELLING_REGEX =
+    /(?:[햇잇겟갓왓봣렷졌쳤혓](?:어|아|지|다|는데|나|을|네|야|ㅋ|$)|됏|어케|외않|않[랫래햇]|볂|햌|앟|뭫|걑)/;
+  const hurriedMatches = utterances.filter((u) => HURRIED_SPELLING_REGEX.test(u));
+  const hurriedSpellingRatePct = Math.round((hurriedMatches.length / utterances.length) * 100);
+  const hurriedSpellingExamples = hurriedMatches.slice(0, 4);
+
   return {
     sampleCount: utterances.length,
     isPredominantlyBanmal,
@@ -716,6 +728,8 @@ export function computeStyleDna(
     ellipsisRatePct,
     trailingConsonantRatePct,
     noSpaceRatePct,
+    hurriedSpellingRatePct,
+    hurriedSpellingExamples,
     topEndings: endingCounts,
     topShortReactions,
     topSignatureTokens,
@@ -739,6 +753,15 @@ function formatStyleDnaBlock(dna: StyleDna | null): string {
   if (dna.noSpaceRatePct >= 25) {
     lines.push(`- 띄어쓰기 습관: 짧은 구어체에서 띄어쓰기 생략 빈도 높음 (${dna.noSpaceRatePct}%)`);
   }
+  if (dna.hurriedSpellingRatePct >= 5) {
+    const exPreview =
+      dna.hurriedSpellingExamples.length > 0
+        ? ` (예: ${dna.hurriedSpellingExamples.map((e) => `"${e.slice(0, 18)}"`).join(', ')})`
+        : '';
+    lines.push(
+      `- 급한 타자·약식 표기 습관 (${dna.hurriedSpellingRatePct}%): 맞춤법을 칼같이 고치지 않고 구어체 축약·받침 흘림을 자연스럽게 둠${exPreview}`
+    );
+  }
   if (dna.topEndings.length > 0) {
     lines.push(`- 실제 자주 쓰는 종결어미: ${dna.topEndings.join(', ')}`);
   }
@@ -761,6 +784,187 @@ function formatStyleDnaBlock(dna: StyleDna | null): string {
     lines.push('- 금지 기호: 말줄임표(.. / ...)를 거의 안 쓰므로 문장 끝에 ... 남발 금지');
   }
   return lines.join('\n');
+}
+
+// =========================================================================
+// Hangul 2-Bulsik Jamo Intentional Mobile Typo Simulator (Post-Rerank)
+// =========================================================================
+const HANGUL_BASE = 0xac00;
+const HANGUL_END = 0xd7a3;
+
+function decomposeHangul(ch: string): { l: number; v: number; t: number } | null {
+  const code = ch.charCodeAt(0);
+  if (code < HANGUL_BASE || code > HANGUL_END) return null;
+  const idx = code - HANGUL_BASE;
+  const l = Math.floor(idx / (21 * 28));
+  const v = Math.floor((idx % (21 * 28)) / 28);
+  const t = idx % 28;
+  return { l, v, t };
+}
+
+function composeHangul(l: number, v: number, t: number): string {
+  return String.fromCharCode(HANGUL_BASE + (l * 21 + v) * 28 + t);
+}
+
+// Compound jongseong merges when rapid typing bleeds next syllable's initial consonant into prev coda
+// Map key: `${prevT}_${nextL}` -> [newPrevT, newNextL]
+const CODA_BLEED_RULES: Record<string, [number, number]> = {
+  '4_18': [6, 5],   // ㄴ + ㅎ -> ㄶ + ㄹ (e.g. 답변했어요 -> 답볂랫어요)
+  '8_18': [15, 5],  // ㄹ + ㅎ -> ㅀ + ㄹ (e.g. 말했어 -> 맓랫어)
+  '1_9': [3, 11],   // ㄱ + ㅅ -> ㄳ + ㅇ (e.g. 박수 -> 밖우 / 밗우)
+  '17_9': [18, 11], // ㅂ + ㅅ -> ㅄ + ㅇ
+  '4_12': [5, 11],  // ㄴ + ㅈ -> ㄵ + ㅇ
+  '8_0': [9, 11],   // ㄹ + ㄱ -> ㄺ + ㅇ
+  '8_6': [10, 11],  // ㄹ + ㅁ -> ㄻ + ㅇ
+  '8_7': [11, 11],  // ㄹ + ㅂ -> ㄼ + ㅇ
+};
+
+const VOWEL_NEIGHBORS: Record<number, number> = {
+  1: 5,  // ㅐ -> ㅔ
+  5: 1,  // ㅔ -> ㅐ
+  4: 0,  // ㅓ -> ㅏ
+  6: 2,  // ㅕ -> ㅑ
+  13: 17, // ㅜ -> ㅠ
+  17: 13, // ㅠ -> ㅜ
+};
+
+const ONSET_NEIGHBORS: Record<number, number> = {
+  0: 15, // ㄱ -> ㅋ
+  15: 0, // ㅋ -> ㄱ
+  3: 16, // ㄷ -> ㅌ
+  16: 3, // ㅌ -> ㄷ
+  7: 17, // ㅂ -> ㅍ
+  12: 14, // ㅈ -> ㅊ
+  18: 5, // ㅎ -> ㄹ
+};
+
+function applyTypoToHangulToken(token: string, rng: () => number): string | null {
+  const chars = Array.from(token);
+  const hangulCount = chars.filter((c) => decomposeHangul(c) !== null).length;
+  if (hangulCount < 2) return null;
+
+  // Priority 1: Rapid 2-bulsik coda bleed (e.g. 답변했어요 -> 답볂랫어요)
+  const bleedCandidates: number[] = [];
+  for (let i = 0; i < chars.length - 1; i++) {
+    const a = decomposeHangul(chars[i]);
+    const b = decomposeHangul(chars[i + 1]);
+    if (!a || !b) continue;
+    if (CODA_BLEED_RULES[`${a.t}_${b.l}`]) {
+      bleedCandidates.push(i);
+    }
+  }
+  if (bleedCandidates.length > 0 && rng() < 0.72) {
+    const pos = bleedCandidates[Math.floor(rng() * bleedCandidates.length)];
+    const a = decomposeHangul(chars[pos])!;
+    const b = decomposeHangul(chars[pos + 1])!;
+    const [newPrevT, newNextL] = CODA_BLEED_RULES[`${a.t}_${b.l}`];
+    const nextT = b.t === 20 ? 19 : b.t; // ㅆ -> ㅅ simultaneously (했 -> 랫)
+    const copy = [...chars];
+    copy[pos] = composeHangul(a.l, a.v, newPrevT);
+    copy[pos + 1] = composeHangul(newNextL, b.v, nextT);
+    return copy.join('');
+  }
+
+  // Priority 2: Casual ㅆ -> ㅅ simplification (e.g. 했어 -> 햇어, 있어 -> 잇어)
+  const ssIndices: number[] = [];
+  for (let i = 0; i < chars.length; i++) {
+    const d = decomposeHangul(chars[i]);
+    if (d && d.t === 20) ssIndices.push(i);
+  }
+  if (ssIndices.length > 0 && rng() < 0.78) {
+    const pos = ssIndices[Math.floor(rng() * ssIndices.length)];
+    const d = decomposeHangul(chars[pos])!;
+    const copy = [...chars];
+    copy[pos] = composeHangul(d.l, d.v, 19);
+    return copy.join('');
+  }
+
+  // Priority 3: Non-initial syllable neighbor vowel/onset thumb-slip (3+ Hangul syllable words only)
+  if (hangulCount >= 3) {
+    const slipIndices: number[] = [];
+    for (let i = 1; i < chars.length; i++) {
+      const d = decomposeHangul(chars[i]);
+      if (!d) continue;
+      if (VOWEL_NEIGHBORS[d.v] !== undefined || ONSET_NEIGHBORS[d.l] !== undefined) {
+        slipIndices.push(i);
+      }
+    }
+    if (slipIndices.length > 0) {
+      const pos = slipIndices[Math.floor(rng() * slipIndices.length)];
+      const d = decomposeHangul(chars[pos])!;
+      const altV = VOWEL_NEIGHBORS[d.v];
+      const altL = ONSET_NEIGHBORS[d.l];
+      const useVowel = altV !== undefined && (altL === undefined || rng() < 0.6);
+      const copy = [...chars];
+      copy[pos] = useVowel
+        ? composeHangul(d.l, altV!, d.t)
+        : composeHangul(altL!, d.v, d.t);
+      return copy.join('');
+    }
+  }
+
+  return null;
+}
+
+export function applyIntentionalKoreanTypos(
+  bubbles: string[],
+  typoLevel: TypoLevel,
+  options?: {
+    isFormalRoom?: boolean;
+    incomingSender?: string;
+    forceApply?: boolean;
+    rng?: () => number;
+  }
+): string[] {
+  if (typoLevel === 'none' || options?.isFormalRoom || bubbles.length === 0) {
+    return bubbles;
+  }
+  const rng = options?.rng ?? Math.random;
+  const triggerProb = options?.forceApply ? 1 : typoLevel === 'natural' ? 0.62 : 0.30;
+  if (rng() > triggerProb) {
+    return bubbles;
+  }
+
+  const totalChars = bubbles.join(' ').trim().length;
+  const maxEdits = typoLevel === 'natural' && totalChars >= 16 ? 2 : 1;
+  const senderLower = (options?.incomingSender ?? '').trim().toLowerCase();
+
+  let editsMade = 0;
+  return bubbles.map((bubble) => {
+    if (editsMade >= maxEdits) return bubble;
+    const trimmed = bubble.trim();
+    if (!trimmed || STANDALONE_SHORT_TOKENS.has(trimmed)) return bubble;
+
+    const parts = bubble.split(/(\s+)/);
+    const eligibleTokenIndices: number[] = [];
+    for (let i = 0; i < parts.length; i++) {
+      const tok = parts[i];
+      if (!tok || /^\s+$/.test(tok)) continue;
+      if (STANDALONE_SHORT_TOKENS.has(tok)) continue;
+      if (/\d|[a-zA-Z]|https?:|www\./.test(tok)) continue;
+      if (senderLower && senderLower.length >= 2 && tok.toLowerCase().includes(senderLower)) {
+        continue;
+      }
+      const hangulCount = Array.from(tok).filter((c) => decomposeHangul(c) !== null).length;
+      if (hangulCount >= 2) {
+        eligibleTokenIndices.push(i);
+      }
+    }
+    if (eligibleTokenIndices.length === 0) return bubble;
+
+    // Shuffle indices slightly and try first valid perturbation
+    for (let attempt = 0; attempt < Math.min(3, eligibleTokenIndices.length); attempt++) {
+      const pickPos =
+        eligibleTokenIndices[Math.floor(rng() * eligibleTokenIndices.length)];
+      const mutated = applyTypoToHangulToken(parts[pickPos], rng);
+      if (mutated && mutated !== parts[pickPos]) {
+        parts[pickPos] = mutated;
+        editsMade++;
+        if (editsMade >= maxEdits) break;
+      }
+    }
+    return parts.join('');
+  });
 }
 
 const QUESTION_CADENCE_REGEX = /[?？]$|(?:뭐|어디|언제|누구|왜|어떻|어때|어떰|몇|줄래|할래|갈래|가능|되냐|되니|돼요|나요|까요)/;
@@ -1204,6 +1408,14 @@ function buildToneModerationRules(
         .join(', ')})과 같은 반응·어미·문장 구조를 반복하지 마세요.` +
         (bannedTokens.length > 0 ? ` 피할 표현: ${bannedTokens.join(', ')}.` : '') +
         (lastUsedEmoticon ? ' 직전 답장에 "ㄱ-"이 있으므로 이번에는 절대 쓰지 마세요.' : '')
+    );
+  }
+
+  if (settings.typoLevel !== 'none') {
+    rules.push(
+      settings.typoLevel === 'natural'
+        ? '- [자연스러운 구어체 표기] 격식 차리는 맞춤법 교정에 얽매이지 말고(예: 햇어, 잇어, 어케 등) 손 가는 대로 편하게 친 카톡 느낌을 살리세요.'
+        : '- [부담 없는 구어체 표기] 지나치게 딱딱한 맞춤법 교정투를 피하고 실제 카톡 구어체 표기 리듬을 유지하세요.'
     );
   }
 
@@ -2013,9 +2225,13 @@ async function runTwoStageStyleReplyPipeline(params: {
     params.roomType === 'group'
       ? `채팅방 유형: 여러 명이 있는 카카오톡 단톡방("${params.roomDisplayName}")\n` +
         '- [단톡방 취사선택 규칙] 1) 나에게 직접 묻거나 호출했거나, 직전 내 말에 대한 반응이거나, 내가 자연스럽게 대화에 낄 만한 질문/화제면 shouldReply=true로 답하고 replyTargetSender에 주된 대상 이름을 적으세요.\n' +
-        '- 2) 다른 사람 둘(예: A와 B)끼리 자기들 사정으로 대화 중이거나, 내가 굳이 반응 안 해도 흐름상 자연스러운 단순 감탄/추임새("ㅋㅋ", "ㅇㅇ", "ㄷㄷ")만 오간 경우에만 shouldReply=false로 판단하고 groupSkipReason에 이유를 적으세요.\n' +
-        '- 3) 여러 발신자나 여러 줄이 한 번에 들어와도 반드시 가장 핵심 대상·주제 하나에 맞춰 한 번만 답장 계획을 세우세요.'
+        '- 2) 누군가 가벼운 한탄·희망사항·넋두리(예: "아~ 뭐하고싶다", "개피곤하네", "집가고싶다")를 던졌을 때도 이 방의 페르소나 지침이나 평소 내 말투에 어울리는 아주 짧은 호응/한 마디(장황한 질문이나 설교 말고 1줄 공감·추임새 정도)를 얹는 편이 자연스럽다면 shouldReply=true로 두고 coreMeaning에 "방 성격과 내 말투에 맞게 아주 짧게 맞장구치거나 한 마디만 거들기"로 정리하세요.\n' +
+        '- 3) 다른 사람 둘(예: A와 B)끼리 구체적인 사정/일정을 주고받거나, 굳이 반응할 필요 없는 단순 감탄("ㅋㅋ", "ㅇㅇ")만 오간 경우에는 shouldReply=false로 두고 groupSkipReason에 이유를 적으세요.\n' +
+        '- 4) 여러 발신자나 여러 줄이 한 번에 들어와도 반드시 가장 핵심 대상·주제 하나에 맞춰 한 번만 답장 계획을 세우세요.'
       : `채팅방 유형: "${params.roomDisplayName}"님과의 1:1 대화 (shouldReply는 항상 true)`,
+    '[주어 생략·무맥락 발화 추론 규칙]\n' +
+      '- 한국어 카톡에서는 주어·목적어를 자주 생략합니다. 직전에 제3자나 다른 대상을 이야기하던 중이 아닌데도 칭찬·외모 평가·상태 표현(예: "개잘생김", "귀엽네", "보고싶다", "멋지네")이 불쑥 오면, 1:1/연인 방에서는 기본적으로 주어/대상을 **나(사용자 본인)** 또는 **방금 말한 상대/상황**으로 자연스럽게 추론해 받아치세요.\n' +
+      '- 일상적인 칭찬·감탄·넋두리("아~ 뭐하고싶다", "개잘생김", "심심해")에 대해 "누구?", "누구 말하는 거야?", "갑자기 왜?", "무슨 뜻이야?"처럼 맥락을 못 알아듣고 기계적으로 되묻지 마세요.',
     hasMultiLineBurst
       ? '[연속 다중 줄 안내] 아래 메시지는 상대가 연속으로 띄어 보낸 한 턴의 발화입니다. 줄마다 따로 대꾸하지 말고 전체 문맥을 하나로 묶어 통합된 coreMeaning 1개만 세우세요.'
       : '',
@@ -2297,6 +2513,12 @@ async function runTwoStageStyleReplyPipeline(params: {
     replyBubbles = [plan.coreMeaning];
   }
 
+  // Post-rerank intentional Korean 2-bulsik Jamo typo injection (when enabled & non-formal room)
+  replyBubbles = applyIntentionalKoreanTypos(replyBubbles, params.settings.typoLevel, {
+    isFormalRoom,
+    incomingSender: params.incomingSender,
+  });
+
   const usedMemSet = new Set(plan.usedMemoryIds);
   const usedMemories = memorySelection.memories
     .filter((m) => usedMemSet.has(m.id))
@@ -2425,7 +2647,7 @@ export async function analyzeToneSamples(params: {
         samples.map((line, i) => `${i + 1}. ${line}`).join('\n')
       : '',
     '',
-    '위 실측 통계와 실제 발화를 분석해 AI가 챗봇 냄새 없이 이 사람의 카톡 리듬과 어미를 재현할 수 있는 특징과 모방 핵심 요약을 작성해 주세요. 특정 욕설이나 "ㄱ-" 같은 기호를 매번 반복하라고 지시하지 말고, 실제 비율과 문장 호흡 중심으로 서술하세요.',
+    '위 실측 통계와 실제 발화를 분석해 AI가 챗봇 냄새 없이 이 사람의 카톡 리듬과 어미를 재현할 수 있는 특징과 모방 핵심 요약을 작성해 주세요. 구어체 맞춤법 완화나 급한 타자 오타(예: 햇어, 받침 흘림 등) 습관이 실제 발화에 보이면 그대로 특징에 포함하고, 특정 욕설이나 "ㄱ-" 같은 기호를 매번 반복하라고 지시하지 마세요.',
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -2532,6 +2754,13 @@ export async function refineToneProfile(params: {
       ? '"ㄱ-" 등 자음 이모티콘은 10번 중 1번 이하(연속 금지), "ㅋㅋ" 도배 금지'
       : '기호와 이모티콘을 연속으로 중복 사용하지 않음';
 
+  const typoDesc =
+    params.settings.typoLevel === 'none'
+      ? '표준 표기 유지 (오타 미적용)'
+      : params.settings.typoLevel === 'subtle'
+        ? '가끔 자연스러운 모바일 손가락 오타/구어체 약식 표기 허용'
+        : '급하게 친 듯한 한글 손가락 오타·받침 흘림(예: 햇어, 답볂랫어요) 적극 허용';
+
   const prompt = [
     `프로필 이름: ${params.name}`,
     formatStyleDnaBlock(dna),
@@ -2549,9 +2778,10 @@ export async function refineToneProfile(params: {
 - 욕설 수준: ${profanityDesc}
 - 줄바꿈 호흡: ${splitDesc}
 - 기호 빈도: ${emoticonDesc}
+- 오타/표기 습관: ${typoDesc}
 - 반복 방지: ${params.settings.antiRepetition ? '매 턴 새로운 표현 사용, 직전 반응 재사용 금지' : '일반'}`,
     '',
-    '위 원문 말투 지침의 개성(반말/존댓말 어미, 실제 문장 길이, 띄어쓰기/표기 습관, 구어체 말머리)은 살리되, AI가 특정 욕설이나 "ㄱ-"을 도배하거나 챗봇처럼 길고 친절하게 쓰는 부작용을 막도록 지침을 다듬어 주세요. 또한 이 말투를 학습시키기 좋은 현실적인 [상대 말 -> 내 답장] 대화 쌍 예시 8개도 함께 만들어 주세요.',
+    '위 원문 말투 지침의 개성(반말/존댓말 어미, 실제 문장 길이, 띄어쓰기/오타 습관, 구어체 말머리)은 살리되, AI가 특정 욕설이나 "ㄱ-"을 도배하거나 챗봇처럼 길고 친절하게 쓰는 부작용을 막도록 지침을 다듬어 주세요. 또한 이 말투를 학습시키기 좋은 현실적인 [상대 말 -> 내 답장] 대화 쌍 예시 8개도 함께 만들어 주세요.',
   ]
     .filter(Boolean)
     .join('\n\n');

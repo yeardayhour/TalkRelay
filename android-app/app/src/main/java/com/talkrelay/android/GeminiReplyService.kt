@@ -85,9 +85,171 @@ object GeminiReplyService {
     private val EUMSEUM_ENDING_REGEX =
         Regex("(?:[임함음됨봄감줌]|ㄹㅇ임|배신임|소리임|거임|건임)[ㅋㅎㅠㅜ?!.~;\\s]*$")
 
+    private fun isFormalRoom(room: RoomConfig): Boolean {
+        return Regex("(?:팀장|상사|직장|거래처|고객|교수|선배|존댓말|해요체|합쇼체|정중|비즈니스)")
+            .containsMatchIn(room.personaPrompt)
+    }
+
     private fun isPartnerRoom(room: RoomConfig): Boolean {
         return Regex("(?:연인|애인|여친|남친|여자친구|남자친구|자기야|여보|다정|달달|사랑|커플|아내|남편)")
             .containsMatchIn(room.personaPrompt)
+    }
+
+    private val CLUELESS_CONFUSION_REGEX =
+        Regex("(?:무슨\\s*뜻이야|누구\\s*말하는\\s*거|누구를\\s*말하는|갑자기\\s*누구)")
+
+    private const val HANGUL_BASE = 0xAC00
+    private const val HANGUL_END = 0xD7A3
+
+    private data class HangulJamo(val l: Int, val v: Int, val t: Int)
+
+    private fun decomposeHangul(ch: Char): HangulJamo? {
+        val code = ch.code
+        if (code < HANGUL_BASE || code > HANGUL_END) return null
+        val idx = code - HANGUL_BASE
+        return HangulJamo(
+            l = idx / (21 * 28),
+            v = (idx % (21 * 28)) / 28,
+            t = idx % 28
+        )
+    }
+
+    private fun composeHangul(l: Int, v: Int, t: Int): Char =
+        (HANGUL_BASE + (l * 21 + v) * 28 + t).toChar()
+
+    private val CODA_BLEED_RULES = mapOf(
+        "4_18" to Pair(6, 5),   // ㄴ + ㅎ -> ㄶ + ㄹ (예: 답변했어요 -> 답볂랫어요)
+        "8_18" to Pair(15, 5),  // ㄹ + ㅎ -> ㅀ + ㄹ
+        "1_9" to Pair(3, 11),   // ㄱ + ㅅ -> ㄳ + ㅇ
+        "17_9" to Pair(18, 11), // ㅂ + ㅅ -> ㅄ + ㅇ
+        "4_12" to Pair(5, 11),  // ㄴ + ㅈ -> ㄵ + ㅇ
+        "8_0" to Pair(9, 11),   // ㄹ + ㄱ -> ㄺ + ㅇ
+        "8_6" to Pair(10, 11),  // ㄹ + ㅁ -> ㄻ + ㅇ
+        "8_7" to Pair(11, 11)   // ㄹ + ㅂ -> ㄼ + ㅇ
+    )
+
+    private val VOWEL_NEIGHBORS = mapOf(
+        1 to 5,
+        5 to 1,
+        4 to 0,
+        6 to 2,
+        13 to 17,
+        17 to 13
+    )
+
+    private val ONSET_NEIGHBORS = mapOf(
+        0 to 15,
+        15 to 0,
+        3 to 16,
+        16 to 3,
+        7 to 17,
+        12 to 14,
+        18 to 5
+    )
+
+    private fun applyTypoToHangulToken(token: String): String? {
+        val chars = token.toCharArray()
+        val hangulCount = chars.count { decomposeHangul(it) != null }
+        if (hangulCount < 2) return null
+
+        val bleedPositions = mutableListOf<Int>()
+        for (i in 0 until chars.size - 1) {
+            val a = decomposeHangul(chars[i]) ?: continue
+            val b = decomposeHangul(chars[i + 1]) ?: continue
+            if (CODA_BLEED_RULES.containsKey("${a.t}_${b.l}")) {
+                bleedPositions.add(i)
+            }
+        }
+        if (bleedPositions.isNotEmpty() && Math.random() < 0.72) {
+            val pos = bleedPositions.random()
+            val a = decomposeHangul(chars[pos])!!
+            val b = decomposeHangul(chars[pos + 1])!!
+            val (newPrevT, newNextL) = CODA_BLEED_RULES["${a.t}_${b.l}"]!!
+            val nextT = if (b.t == 20) 19 else b.t
+            chars[pos] = composeHangul(a.l, a.v, newPrevT)
+            chars[pos + 1] = composeHangul(newNextL, b.v, nextT)
+            return String(chars)
+        }
+
+        val ssPositions = mutableListOf<Int>()
+        for (i in chars.indices) {
+            val d = decomposeHangul(chars[i])
+            if (d != null && d.t == 20) ssPositions.add(i)
+        }
+        if (ssPositions.isNotEmpty() && Math.random() < 0.78) {
+            val pos = ssPositions.random()
+            val d = decomposeHangul(chars[pos])!!
+            chars[pos] = composeHangul(d.l, d.v, 19)
+            return String(chars)
+        }
+
+        if (hangulCount >= 3) {
+            val slipPositions = mutableListOf<Int>()
+            for (i in 1 until chars.size) {
+                val d = decomposeHangul(chars[i]) ?: continue
+                if (VOWEL_NEIGHBORS.containsKey(d.v) || ONSET_NEIGHBORS.containsKey(d.l)) {
+                    slipPositions.add(i)
+                }
+            }
+            if (slipPositions.isNotEmpty()) {
+                val pos = slipPositions.random()
+                val d = decomposeHangul(chars[pos])!!
+                val altV = VOWEL_NEIGHBORS[d.v]
+                val altL = ONSET_NEIGHBORS[d.l]
+                val useVowel = altV != null && (altL == null || Math.random() < 0.6)
+                chars[pos] = if (useVowel) {
+                    composeHangul(d.l, altV!!, d.t)
+                } else {
+                    composeHangul(altL!!, d.v, d.t)
+                }
+                return String(chars)
+            }
+        }
+        return null
+    }
+
+    fun applyIntentionalKoreanTypos(
+        bubbles: List<String>,
+        typoLevel: String,
+        formalRoom: Boolean,
+        incomingSender: String
+    ): List<String> {
+        if (typoLevel == "none" || formalRoom || bubbles.isEmpty()) return bubbles
+        val triggerProb = if (typoLevel == "natural") 0.62 else 0.30
+        if (Math.random() > triggerProb) return bubbles
+
+        val totalChars = bubbles.joinToString(" ").trim().length
+        val maxEdits = if (typoLevel == "natural" && totalChars >= 16) 2 else 1
+        val senderLower = incomingSender.trim().lowercase()
+        var editsMade = 0
+
+        return bubbles.map { bubble ->
+            if (editsMade >= maxEdits) return@map bubble
+            val trimmed = bubble.trim()
+            if (trimmed.isEmpty() || trimmed in STANDALONE_SHORT_TOKENS) return@map bubble
+
+            val tokens = bubble.split(Regex("(?<=\\s)|(?=\\s)")).toMutableList()
+            val eligible = mutableListOf<Int>()
+            for (i in tokens.indices) {
+                val tok = tokens[i]
+                if (tok.isBlank() || tok in STANDALONE_SHORT_TOKENS) continue
+                if (Regex("\\d|[a-zA-Z]|https?:|www\\.").containsMatchIn(tok)) continue
+                if (senderLower.length >= 2 && tok.lowercase().contains(senderLower)) continue
+                if (tok.count { decomposeHangul(it) != null } >= 2) eligible.add(i)
+            }
+            if (eligible.isEmpty()) return@map bubble
+
+            for (attempt in 0 until minOf(3, eligible.size)) {
+                val pos = eligible.random()
+                val mutated = applyTypoToHangulToken(tokens[pos])
+                if (mutated != null && mutated != tokens[pos]) {
+                    tokens[pos] = mutated
+                    editsMade++
+                    if (editsMade >= maxEdits) break
+                }
+            }
+            tokens.joinToString("")
+        }
     }
 
     private fun isHarshOrEumseumLine(line: String): Boolean {
@@ -192,6 +354,9 @@ object GeminiReplyService {
         } else if (HARSH_PROFANITY_REGEXES.any { it.containsMatchIn(joined) }) {
             return "과한 욕설/비속어가 포함되었습니다. 거친 표현을 빼고 자연스러운 일상 반말로 다시 작성하세요."
         }
+        if (CLUELESS_CONFUSION_REGEX.containsMatchIn(joined)) {
+            return "주어가 생략된 말을 못 알아듣고 '누구?'/'무슨 뜻?'으로 되묻지 말고, 맥락상 자연스럽게 받아치세요."
+        }
         if (recentOutgoingTurns.isNotEmpty()) {
             val recent4 = recentOutgoingTurns.takeLast(4)
             val candNorm = normalizeForSim(joined)
@@ -227,11 +392,18 @@ object GeminiReplyService {
         val partnerRoom = isPartnerRoom(room)
 
         val roomTypeGuide = if (room.roomType == "group") {
-            "이 대화방은 여러 명이 참여하는 카카오톡 단톡방(\"${room.displayName}\")입니다. 발신자(\"$incomingSender\")에게 자연스럽게 호응하되 간결하게 답하세요."
+            "이 대화방은 여러 명이 참여하는 카카오톡 단톡방(\"${room.displayName}\")입니다. 발신자(\"$incomingSender\")에게 자연스럽게 호응하되, 가벼운 한탄·혼잣말에는 장황하게 묻지 말고 방 페르소나와 내 말투에 맞는 짧은 공감 한 마디만 얹어도 좋습니다."
         } else {
             "이 대화방은 \"${room.displayName}\"님과의 1:1 카카오톡 대화입니다."
         }
 
+        val ellipsisGuide = """
+            [주어 생략·무맥락 발화 추론 규칙]
+            - 한국어 카톡에서는 주어·목적어를 생략하고 바로 감탄·평가·상태를 말합니다. 직전에 제3자를 언급하던 중이 아니라면 1:1/연인 방에서 갑작스러운 외모 칭찬·평가(예: "개잘생김", "귀엽네")의 주어는 기본적으로 '나(사용자 본인)'로 추론해 자연스럽게 받아치세요.
+            - 맥락을 못 알아듣고 "누구?", "누구 말하는 거야?", "무슨 뜻이야?"처럼 엉뚱하게 되묻지 마세요.
+        """.trimIndent()
+
+        val typoLevel = toneProfile?.typoLevel ?: "none"
         val toneBlock = buildToneInstructionBlock(toneProfile, partnerRoom)
         val splitRuleBlock = if (room.splitReplyEnabled) {
             """
@@ -259,6 +431,9 @@ object GeminiReplyService {
             appendLine("- [욕설 절제] 쌉소리, 개소리, 지랄, 꺼져, 미친, ㅅㅂ 같은 비속어·욕설은 절대 쓰지 말고, 자연스러운 일상 말투로 답하세요.")
             appendLine("- [기호 절제] 'ㄱ-'은 10번 중 1번 이하로만 쓰고 직전 답장에 썼다면 연속 사용 금지. 'ㅋㅋ'만 도배하지 마세요.")
             appendLine("- [적당한 줄바꿈] 보통 1~2줄로 작성하고 한 단어를 글자마다 쪼개지 마세요.")
+            if (typoLevel != "none") {
+                appendLine("- [자연스러운 구어체 표기] 격식 차리는 맞춤법 교정에 얽매이지 말고 손 가는 대로 편하게 친 카톡 느낌을 살리세요.")
+            }
             if (recentOutgoingTurns.isNotEmpty()) {
                 val recentPreview = recentOutgoingTurns.takeLast(4).joinToString(", ") { "\"${it.replace("\n", " / ")}\"" }
                 appendLine("- [반복 금지 — 최우선] 최근 이미 보낸 답장($recentPreview)과 같은 표현·어미·'ㄱ-'을 절대 재사용하지 마세요.")
@@ -268,6 +443,7 @@ object GeminiReplyService {
         fun buildSys(retryHint: String? = null): String = buildString {
             appendLine("당신은 사용자의 카카오톡 답장을 대신 작성하는 AI 비서입니다.")
             appendLine(roomTypeGuide)
+            appendLine("\n$ellipsisGuide")
             appendLine("\n[대화방 페르소나 및 관계 지침]\n${room.personaPrompt}")
             if (toneBlock.isNotBlank()) {
                 appendLine("\n$toneBlock")
@@ -323,7 +499,13 @@ object GeminiReplyService {
                 bubbles = retryBubbles
             }
         }
-        return bubbles.joinToString("\n")
+        val finalBubbles = applyIntentionalKoreanTypos(
+            bubbles = bubbles,
+            typoLevel = typoLevel,
+            formalRoom = isFormalRoom(room),
+            incomingSender = incomingSender
+        )
+        return finalBubbles.joinToString("\n")
     }
 
     fun analyzeToneSamples(

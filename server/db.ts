@@ -583,6 +583,12 @@ function parseToneSettings(raw: string | null | undefined): ToneSettings {
         typeof parsed.antiRepetition === 'boolean'
           ? parsed.antiRepetition
           : DEFAULT_TONE_SETTINGS.antiRepetition,
+      typoLevel:
+        parsed.typoLevel === 'none' ||
+        parsed.typoLevel === 'subtle' ||
+        parsed.typoLevel === 'natural'
+          ? parsed.typoLevel
+          : DEFAULT_TONE_SETTINGS.typoLevel,
     };
   } catch {
     return { ...DEFAULT_TONE_SETTINGS };

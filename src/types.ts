@@ -14,12 +14,14 @@ export type QueueStatus = 'pending' | 'approved_queued' | 'dispatched' | 'dismis
 export type ProfanityLevel = 'none' | 'mild' | 'moderate';
 export type SplitLevel = 'single' | 'moderate' | 'frequent';
 export type EmoticonCap = 'low' | 'normal' | 'frequent';
+export type TypoLevel = 'none' | 'subtle' | 'natural';
 
 export interface ToneSettings {
   profanityLevel: ProfanityLevel;
   splitLevel: SplitLevel;
   emoticonCap: EmoticonCap;
   antiRepetition: boolean;
+  typoLevel: TypoLevel;
 }
 
 export interface ToneConversationPair {
@@ -35,6 +37,7 @@ export const DEFAULT_TONE_SETTINGS: ToneSettings = {
   splitLevel: 'moderate',
   emoticonCap: 'low',
   antiRepetition: true,
+  typoLevel: 'none',
 };
 
 export interface ToneProfile {
