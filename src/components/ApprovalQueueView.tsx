@@ -23,6 +23,9 @@ interface ApprovalQueueViewProps {
   onRegenerate: (id: string, extraInstruction?: string) => Promise<void>;
   onDismiss: (id: string) => Promise<void>;
   onSimulateDispatch: (id: string) => Promise<void>;
+  onDeleteLog: (id: string) => Promise<void>;
+  onClearLogs: () => Promise<number>;
+  onClearHistory: () => Promise<number>;
   onGoToSimulator: () => void;
 }
 
@@ -61,6 +64,9 @@ export const ApprovalQueueView: React.FC<ApprovalQueueViewProps> = ({
   onRegenerate,
   onDismiss,
   onSimulateDispatch,
+  onDeleteLog,
+  onClearLogs,
+  onClearHistory,
   onGoToSimulator,
 }) => {
   const [subTab, setSubTab] = useState<'pending' | 'logs' | 'history'>('pending');
@@ -71,6 +77,8 @@ export const ApprovalQueueView: React.FC<ApprovalQueueViewProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const [confirmClearLogs, setConfirmClearLogs] = useState(false);
+  const [confirmClearHistory, setConfirmClearHistory] = useState(false);
 
   const activeItems = useMemo(
     () => queue.filter((q) => q.status === 'pending' || q.status === 'approved_queued'),
@@ -373,19 +381,64 @@ export const ApprovalQueueView: React.FC<ApprovalQueueViewProps> = ({
       {subTab === 'logs' && (
         <div className="rounded-xl border border-slate-200 bg-white">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-3.5">
-            <h2 className="text-sm font-semibold text-slate-900">최근 수신 및 AI 답장 로그</h2>
-            <div className="relative w-full sm:w-64">
-              <Search
-                className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
-                aria-hidden="true"
-              />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="대화방, 발신자, 내용 검색..."
-                className="w-full rounded-lg border border-slate-200 py-1.5 pl-8 pr-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
-              />
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">최근 수신 및 AI 답장 로그</h2>
+              <p className="text-[11px] text-slate-500">
+                표시되는 기록을 개별 삭제하거나 전체 비우기할 수 있습니다.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+              <div className="relative flex-1 sm:w-64 sm:flex-initial">
+                <Search
+                  className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
+                  aria-hidden="true"
+                />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="대화방, 발신자, 내용 검색..."
+                  className="w-full rounded-lg border border-slate-200 py-1.5 pl-8 pr-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+                />
+              </div>
+
+              {logs.length > 0 && (
+                confirmClearLogs ? (
+                  <div className="inline-flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={busyId === 'clear_logs'}
+                      onClick={() =>
+                        handleAction('clear_logs', async () => {
+                          const cnt = await onClearLogs();
+                          setConfirmClearLogs(false);
+                          setNotice(`전체 메시지 로그 ${cnt}건을 비웠습니다.`);
+                        })
+                      }
+                      className="inline-flex items-center gap-1 rounded-lg bg-red-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50 whitespace-nowrap"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>정말 비우기</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmClearLogs(false)}
+                      className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 whitespace-nowrap"
+                    >
+                      취소
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClearLogs(true)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-600 transition-colors hover:border-red-200 hover:bg-red-50 hover:text-red-700 whitespace-nowrap"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>로그 전체 지우기</span>
+                  </button>
+                )
+              )}
             </div>
           </div>
 
@@ -404,6 +457,7 @@ export const ApprovalQueueView: React.FC<ApprovalQueueViewProps> = ({
                     <th className="px-4 py-2.5 font-semibold">메시지 내용</th>
                     <th className="px-4 py-2.5 font-semibold">상태</th>
                     <th className="px-4 py-2.5 font-semibold text-right">소스</th>
+                    <th className="px-3 py-2.5 font-semibold text-right">삭제</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -445,6 +499,19 @@ export const ApprovalQueueView: React.FC<ApprovalQueueViewProps> = ({
                       <td className="px-4 py-2.5 text-right font-mono text-slate-500 whitespace-nowrap">
                         {log.source}
                       </td>
+                      <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          disabled={busyId === log.id}
+                          onClick={() =>
+                            handleAction(log.id, () => onDeleteLog(log.id))
+                          }
+                          aria-label="로그 삭제"
+                          className="rounded p-1 text-slate-400 transition-colors hover:bg-red-50 hover:text-red-600 disabled:opacity-40"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -456,6 +523,48 @@ export const ApprovalQueueView: React.FC<ApprovalQueueViewProps> = ({
 
       {subTab === 'history' && (
         <div className="rounded-xl border border-slate-200 bg-white">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-5 py-3.5">
+            <h2 className="text-sm font-semibold text-slate-900">
+              처리 완료 및 무시된 대기열 기록 ({historyItems.length})
+            </h2>
+            {historyItems.length > 0 && (
+              confirmClearHistory ? (
+                <div className="inline-flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={busyId === 'clear_history'}
+                    onClick={() =>
+                      handleAction('clear_history', async () => {
+                        const cnt = await onClearHistory();
+                        setConfirmClearHistory(false);
+                        setNotice(`처리 완료 기록 ${cnt}건을 비웠습니다.`);
+                      })
+                    }
+                    className="inline-flex items-center gap-1 rounded-lg bg-red-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50 whitespace-nowrap"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>정말 비우기</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClearHistory(false)}
+                    className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50 whitespace-nowrap"
+                  >
+                    취소
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmClearHistory(true)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-600 transition-colors hover:border-red-200 hover:bg-red-50 hover:text-red-700 whitespace-nowrap"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>처리 기록 비우기</span>
+                </button>
+              )
+            )}
+          </div>
           {historyItems.length === 0 ? (
             <div className="py-12 text-center text-xs text-slate-500">
               아직 승인 완료되거나 무시된 대기열 기록이 없습니다.

@@ -45,7 +45,7 @@ export const RoomModal: React.FC<RoomModalProps> = ({
   const [roomKey, setRoomKey] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [roomType, setRoomType] = useState<RoomType>('direct');
-  const [replyMode, setReplyMode] = useState<ReplyMode>('approval');
+  const [replyMode, setReplyMode] = useState<ReplyMode>('off');
   const [presetId, setPresetId] = useState('friend');
   const [personaPrompt, setPersonaPrompt] = useState(PERSONA_PRESETS[0].prompt);
   const [toneProfileId, setToneProfileId] = useState<string | null>(null);
@@ -84,7 +84,7 @@ export const RoomModal: React.FC<RoomModalProps> = ({
       setRoomKey('');
       setDisplayName('');
       setRoomType('direct');
-      setReplyMode('approval');
+      setReplyMode('off');
       setPresetId('friend');
       setPersonaPrompt(PERSONA_PRESETS[0].prompt);
       setToneProfileId(defaultTone?.id ?? null);

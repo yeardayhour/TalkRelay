@@ -37,7 +37,7 @@ db.exec(`
     room_key TEXT UNIQUE NOT NULL,
     display_name TEXT NOT NULL,
     room_type TEXT NOT NULL DEFAULT 'direct',
-    reply_mode TEXT NOT NULL DEFAULT 'approval',
+    reply_mode TEXT NOT NULL DEFAULT 'off',
     relationship_preset TEXT NOT NULL DEFAULT 'friend',
     persona_prompt TEXT NOT NULL,
     context_window INTEGER NOT NULL DEFAULT 20,
@@ -91,7 +91,7 @@ db.exec(`
     token_preview TEXT,
     token_updated_at TEXT,
     global_guardrails TEXT NOT NULL,
-    default_unknown_room_mode TEXT NOT NULL DEFAULT 'approval',
+    default_unknown_room_mode TEXT NOT NULL DEFAULT 'off',
     default_tone_profile_id TEXT,
     collect_unknown_rooms INTEGER NOT NULL DEFAULT 1,
     quiet_hours_enabled INTEGER NOT NULL DEFAULT 0,
@@ -99,7 +99,8 @@ db.exec(`
     quiet_hours_end TEXT NOT NULL DEFAULT '07:30',
     my_status_note TEXT NOT NULL DEFAULT '',
     sensitive_keywords TEXT NOT NULL DEFAULT '계좌,송금,이체,비밀번호,인증번호,신분증,급해',
-    ignore_media_only_notifications INTEGER NOT NULL DEFAULT 1
+    ignore_media_only_notifications INTEGER NOT NULL DEFAULT 1,
+    burst_debounce_ms INTEGER NOT NULL DEFAULT 3200
   );
 
   CREATE TABLE IF NOT EXISTS tone_profiles (
@@ -164,6 +165,12 @@ db.exec(`
     vector_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS schema_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
 `);
 
 function ensureColumn(tableName: string, columnName: string, definition: string): void {
@@ -198,6 +205,7 @@ ensureColumn(
   "TEXT NOT NULL DEFAULT '계좌,송금,이체,비밀번호,인증번호,신분증,급해'"
 );
 ensureColumn('bridge_settings', 'ignore_media_only_notifications', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('bridge_settings', 'burst_debounce_ms', 'INTEGER NOT NULL DEFAULT 3200');
 ensureColumn('tone_profiles', 'conversation_pairs_json', "TEXT NOT NULL DEFAULT '[]'");
 ensureColumn('tone_profiles', 'tone_settings_json', "TEXT NOT NULL DEFAULT '{}'");
 
@@ -217,6 +225,71 @@ export function verifyTimingSafeHash(rawToken: string, expectedHexHash: string):
   return crypto.timingSafeEqual(a, b);
 }
 
+export function hashOwnerPassword(rawPassword: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(rawPassword, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+export function verifyOwnerPassword(rawPassword: string, storedHash: string): boolean {
+  const parts = storedHash.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, expectedHex] = parts;
+  if (!salt || !expectedHex || expectedHex.length !== 128) return false;
+  const derived = crypto.scryptSync(rawPassword, salt, 64);
+  const expected = Buffer.from(expectedHex, 'hex');
+  if (derived.length !== expected.length) return false;
+  return crypto.timingSafeEqual(derived, expected);
+}
+
+export function hasAdminPasswordHash(): boolean {
+  const row = db
+    .prepare('SELECT value FROM schema_meta WHERE key = ?')
+    .get('owner_password_hash') as { value: string } | undefined;
+  return Boolean(row?.value);
+}
+
+export function verifyStoredAdminPassword(rawPassword: string): boolean {
+  const row = db
+    .prepare('SELECT value FROM schema_meta WHERE key = ?')
+    .get('owner_password_hash') as { value: string } | undefined;
+  if (!row?.value) return false;
+  return verifyOwnerPassword(rawPassword, row.value);
+}
+
+export function claimAdminPasswordIfUnset(rawPassword: string): boolean {
+  const passwordHash = hashOwnerPassword(rawPassword);
+  const now = nowIso();
+  const res = db
+    .prepare('INSERT OR IGNORE INTO schema_meta (key, value, updated_at) VALUES (?, ?, ?)')
+    .run('owner_password_hash', passwordHash, now);
+  return Number(res.changes) > 0;
+}
+
+export function updateAdminPasswordHash(rawPassword: string): number {
+  const passwordHash = hashOwnerPassword(rawPassword);
+  db.prepare(
+    'INSERT OR REPLACE INTO schema_meta (key, value, updated_at) VALUES (?, ?, ?)'
+  ).run('owner_password_hash', passwordHash, nowIso());
+  return bumpOwnerAuthVersion();
+}
+
+export function getOwnerAuthVersion(): number {
+  const row = db
+    .prepare('SELECT value FROM schema_meta WHERE key = ?')
+    .get('owner_auth_version') as { value: string } | undefined;
+  const parsed = Number(row?.value ?? '1');
+  return Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : 1;
+}
+
+export function bumpOwnerAuthVersion(): number {
+  const next = getOwnerAuthVersion() + 1;
+  db.prepare(
+    'INSERT OR REPLACE INTO schema_meta (key, value, updated_at) VALUES (?, ?, ?)'
+  ).run('owner_auth_version', String(next), nowIso());
+  return next;
+}
+
 function seedInitialData(): void {
   const existingSettings = db
     .prepare('SELECT id FROM bridge_settings WHERE id = ?')
@@ -233,8 +306,24 @@ function seedInitialData(): void {
     ).run(
       'default',
       '금전 거래, 비밀번호, 인증번호 요청에는 절대 응하지 마세요. 확정되지 않은 일정은 "확인 후 답장할게" 또는 "확인 후 말씀드리겠습니다"로 답하고, 실제 카카오톡 메신저처럼 자연스럽고 간결하게 작성하세요.',
-      'approval'
+      'off'
     );
+  }
+
+  // One-time migration: unify unknown room handling straight into Persona list with default 'off'
+  const migratedOffFlag = db
+    .prepare('SELECT value FROM schema_meta WHERE key = ?')
+    .get('default_unknown_room_mode_off_v1') as { value: string } | undefined;
+  if (!migratedOffFlag) {
+    db.prepare(
+      `UPDATE bridge_settings
+       SET default_unknown_room_mode = 'off', collect_unknown_rooms = 1
+       WHERE id = 'default'`
+    ).run();
+    db.prepare('DELETE FROM uncollected_detections').run();
+    db.prepare(
+      'INSERT OR REPLACE INTO schema_meta (key, value, updated_at) VALUES (?, ?, ?)'
+    ).run('default_unknown_room_mode_off_v1', '1', nowIso());
   }
 
   const roomCountRow = db.prepare('SELECT COUNT(*) as cnt FROM rooms').get() as { cnt: number };
@@ -955,6 +1044,10 @@ export function insertMessage(input: {
   return mapMessage(row);
 }
 
+export function updateMessageStatus(id: string, status: MessageStatus): void {
+  db.prepare('UPDATE messages SET status = ? WHERE id = ?').run(status, id);
+}
+
 export function getLastOutgoingMessageAt(roomId: string): number | null {
   const row = db
     .prepare(
@@ -977,6 +1070,24 @@ export function listRecentLogs(limit = 120): ChatMessage[] {
     )
     .all(limit) as unknown as MessageRow[];
   return rows.map(mapMessage);
+}
+
+export function deleteSingleLogMessage(id: string): boolean {
+  const res = db.prepare('DELETE FROM messages WHERE id = ?').run(id);
+  return Number(res.changes) > 0;
+}
+
+export function clearAllMessageLogs(): number {
+  const res = db.prepare('DELETE FROM messages').run();
+  db.prepare(`DELETE FROM bridge_dispatches WHERE status IN ('dispatched', 'failed')`).run();
+  return Number(res.changes);
+}
+
+export function clearQueueHistory(): number {
+  const res = db
+    .prepare(`DELETE FROM reply_queue WHERE status IN ('dispatched', 'dismissed')`)
+    .run();
+  return Number(res.changes);
 }
 
 export function listQueue(limit = 60): QueueItem[] {
@@ -1404,6 +1515,7 @@ interface BridgeSettingsRow {
   my_status_note: string;
   sensitive_keywords: string;
   ignore_media_only_notifications: number;
+  burst_debounce_ms: number;
 }
 
 export function getBridgeSettings(appUrl: string): BridgeSettings {
@@ -1420,7 +1532,7 @@ export function getBridgeSettings(appUrl: string): BridgeSettings {
     tokenUpdatedAt: row.token_updated_at,
     globalGuardrails: row.global_guardrails,
     defaultUnknownRoomMode:
-      row.default_unknown_room_mode === 'off' ? 'off' : 'approval',
+      row.default_unknown_room_mode === 'approval' ? 'approval' : 'off',
     defaultToneProfileId: row.default_tone_profile_id ?? null,
     collectUnknownRooms: (row.collect_unknown_rooms ?? 1) === 1,
     quietHoursEnabled: (row.quiet_hours_enabled ?? 0) === 1,
@@ -1430,6 +1542,10 @@ export function getBridgeSettings(appUrl: string): BridgeSettings {
     sensitiveKeywords:
       row.sensitive_keywords ?? '계좌,송금,이체,비밀번호,인증번호,신분증,급해',
     ignoreMediaOnlyNotifications: (row.ignore_media_only_notifications ?? 1) === 1,
+    burstDebounceMs:
+      typeof row.burst_debounce_ms === 'number' && Number.isFinite(row.burst_debounce_ms)
+        ? Math.max(0, Math.min(15000, Math.round(row.burst_debounce_ms)))
+        : 3200,
     appUrl,
   };
 }
@@ -1445,6 +1561,7 @@ export function updateBridgeSettings(patch: {
   myStatusNote?: string;
   sensitiveKeywords?: string;
   ignoreMediaOnlyNotifications?: boolean;
+  burstDebounceMs?: number;
 }): void {
   const row = db
     .prepare('SELECT * FROM bridge_settings WHERE id = ?')
@@ -1481,13 +1598,17 @@ export function updateBridgeSettings(patch: {
         ? 1
         : 0
       : (row.ignore_media_only_notifications ?? 1);
+  const burstDebounceMs =
+    patch.burstDebounceMs !== undefined
+      ? Math.max(0, Math.min(15000, Math.round(patch.burstDebounceMs)))
+      : (row.burst_debounce_ms ?? 3200);
 
   db.prepare(
     `UPDATE bridge_settings
      SET global_guardrails = ?, default_unknown_room_mode = ?, default_tone_profile_id = ?,
          collect_unknown_rooms = ?, quiet_hours_enabled = ?, quiet_hours_start = ?,
          quiet_hours_end = ?, my_status_note = ?, sensitive_keywords = ?,
-         ignore_media_only_notifications = ?
+         ignore_media_only_notifications = ?, burst_debounce_ms = ?
      WHERE id = ?`
   ).run(
     guardrails,
@@ -1500,6 +1621,7 @@ export function updateBridgeSettings(patch: {
     myStatusNote,
     sensitiveKeywords,
     ignoreMediaOnly,
+    burstDebounceMs,
     'default'
   );
 }

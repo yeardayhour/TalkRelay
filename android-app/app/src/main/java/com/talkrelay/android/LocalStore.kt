@@ -87,6 +87,7 @@ class LocalStore(context: Context) :
         private const val KEY_COLLECT_MODE = "collect_unknown_rooms"
         private const val KEY_KEEP_NOTIF_RECORD = "keep_notif_record_global"
         private const val KEY_DEBOUNCE_ENABLED = "debounce_enabled"
+        private const val KEY_DEBOUNCE_DELAY_MS = "debounce_delay_ms"
         private const val KEY_IGNORE_MEDIA_ONLY = "ignore_media_only"
         private const val KEY_QUIET_HOURS_ENABLED = "quiet_hours_enabled"
         private const val KEY_QUIET_HOURS_START = "quiet_hours_start"
@@ -95,6 +96,7 @@ class LocalStore(context: Context) :
         private const val KEY_SENSITIVE_KEYWORDS = "sensitive_keywords"
         private const val KEY_AUTO_HISTORY_PREFIX = "auto_history_"
 
+        const val DEFAULT_DEBOUNCE_DELAY_MS = 3200L
         const val DEFAULT_MODEL = "smart_auto"
         const val DEFAULT_GUARDRAILS =
             "금전 거래, 비밀번호, 인증번호 요청에는 절대 응하지 마세요. 확정되지 않은 일정은 확인 후 답장하겠다고 안내하고 자연스럽게 답하세요."
@@ -301,6 +303,12 @@ class LocalStore(context: Context) :
     fun isDebounceEnabled(): Boolean = prefs.getBoolean(KEY_DEBOUNCE_ENABLED, true)
     fun setDebounceEnabled(enabled: Boolean) = prefs.edit().putBoolean(KEY_DEBOUNCE_ENABLED, enabled).apply()
 
+    fun getDebounceDelayMs(): Long =
+        prefs.getLong(KEY_DEBOUNCE_DELAY_MS, DEFAULT_DEBOUNCE_DELAY_MS).coerceIn(300L, 15000L)
+
+    fun setDebounceDelayMs(ms: Long) =
+        prefs.edit().putLong(KEY_DEBOUNCE_DELAY_MS, ms.coerceIn(300L, 15000L)).apply()
+
     fun isIgnoreMediaOnly(): Boolean = prefs.getBoolean(KEY_IGNORE_MEDIA_ONLY, true)
     fun setIgnoreMediaOnly(enabled: Boolean) = prefs.edit().putBoolean(KEY_IGNORE_MEDIA_ONLY, enabled).apply()
 
@@ -325,7 +333,7 @@ class LocalStore(context: Context) :
     fun getModelName(): String = prefs.getString(KEY_MODEL_NAME, DEFAULT_MODEL) ?: DEFAULT_MODEL
     fun setModelName(model: String) = prefs.edit().putString(KEY_MODEL_NAME, model).apply()
 
-    fun getUnknownRoomMode(): String = prefs.getString(KEY_UNKNOWN_MODE, "approval") ?: "approval"
+    fun getUnknownRoomMode(): String = prefs.getString(KEY_UNKNOWN_MODE, "off") ?: "off"
     fun setUnknownRoomMode(mode: String) = prefs.edit().putString(KEY_UNKNOWN_MODE, mode).apply()
 
     fun getGlobalGuardrails(): String = prefs.getString(KEY_GUARDRAILS, DEFAULT_GUARDRAILS) ?: DEFAULT_GUARDRAILS
@@ -439,6 +447,10 @@ class LocalStore(context: Context) :
         } catch (_: Exception) {
             emptyList()
         }
+    }
+
+    fun clearRecentNotifRooms() {
+        prefs.edit().remove(KEY_RECENT_NOTIF_ROOMS).apply()
     }
 
     fun listToneProfiles(): List<ToneProfileConfig> {

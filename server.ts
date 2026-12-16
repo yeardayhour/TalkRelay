@@ -7,7 +7,11 @@ import {
   ackBridgeDispatch,
   applyToneToAllRooms,
   approveQueueItem,
+  bumpOwnerAuthVersion,
+  claimAdminPasswordIfUnset,
+  clearAllMessageLogs,
   clearPersonaMemories,
+  clearQueueHistory,
   clearRoomMessages,
   clearUncollectedDetections,
   createBridgeDispatch,
@@ -17,6 +21,7 @@ import {
   createToneProfile,
   deletePersonaMemory,
   deleteRoom,
+  deleteSingleLogMessage,
   deleteSingleMessage,
   deleteToneProfile,
   deleteUncollectedDetection,
@@ -25,6 +30,7 @@ import {
   getBridgeSettings,
   getDefaultToneProfile,
   getLastOutgoingMessageAt,
+  getOwnerAuthVersion,
   getPersonaMemoryById,
   getQueueItemById,
   getRoomById,
@@ -33,6 +39,7 @@ import {
   getRoomMessageById,
   getToneProfileById,
   getUncollectedDetectionById,
+  hasAdminPasswordHash,
   insertMessage,
   listFallbackOutboxDispatches,
   listOutboxQueue,
@@ -48,7 +55,9 @@ import {
   prependToneConversationPair,
   recordUncollectedDetection,
   rotateBridgeToken,
+  updateAdminPasswordHash,
   updateBridgeSettings,
+  updateMessageStatus,
   updatePersonaMemory,
   updateQueueDraft,
   updateRoom,
@@ -56,6 +65,7 @@ import {
   updateToneProfile,
   upsertPersonaMemories,
   verifyBridgeBearerToken,
+  verifyStoredAdminPassword,
 } from './server/db.ts';
 import {
   analyzeToneSamples,
@@ -199,7 +209,7 @@ function parseReplyMode(value: unknown): ReplyMode {
   if (value === 'auto' || value === 'approval' || value === 'off') {
     return value;
   }
-  return 'approval';
+  return 'off';
 }
 
 function clampInt(value: unknown, min: number, max: number, fallback: number): number {
@@ -232,10 +242,27 @@ function formatGeminiError(err: unknown): { status: number; message: string } {
         'Gemini API 키가 유효하지 않거나 설정되지 않았습니다. Settings > Secrets 패널에서 GEMINI_API_KEY를 확인해 주세요.',
     };
   }
-  if (rawMessage.includes('RESOURCE_EXHAUSTED') || e?.status === 429) {
+  if (rawMessage.includes('RESOURCE_EXHAUSTED') || rawMessage.includes('429') || e?.status === 429) {
     return {
       status: 429,
       message: 'Gemini API 할당량 제한에 도달했습니다. 잠시 후 다시 시도해 주세요.',
+    };
+  }
+  if (
+    rawMessage.includes('503') ||
+    rawMessage.includes('UNAVAILABLE') ||
+    rawMessage.includes('high demand') ||
+    e?.status === 503
+  ) {
+    return {
+      status: 503,
+      message: 'Gemini API 서버가 일시적으로 혼잡합니다(503). 잠시 후 다시 시도해 주세요.',
+    };
+  }
+  if (e?.name === 'TimeoutError' || rawMessage.toLowerCase().includes('timeout')) {
+    return {
+      status: 504,
+      message: 'AI 응답 대기 시간이 초과되었습니다. 잠시 후 다시 시도해 주세요.',
     };
   }
   return {
@@ -286,32 +313,6 @@ async function processIncomingMessage(params: {
   const effectiveNewRoomKey = resolvedIncoming.resolvedRoomKey || params.roomKey;
 
   if (!room) {
-    if (!bridge.collectUnknownRooms) {
-      recordUncollectedDetection({
-        roomKey: effectiveNewRoomKey,
-        senderName: params.senderName,
-        messageText: params.messageText,
-        isGroupChat: params.isGroupChat,
-      });
-      return {
-        action: 'not_collected' as const,
-        room: null,
-        incomingMessage: null,
-        replyMessage: null,
-        replyMessages: [] as ChatMessage[],
-        replyBubbles: [] as string[],
-        scheduledDelayMs: 0,
-        bubbleIntervalMs: 1200,
-        keepNotifRecord: false,
-        downgradeReason: null,
-        queueItem: null,
-        contextMessages: [] as ChatMessage[],
-        modelUsed: null,
-        latencyMs: Date.now() - startedAt,
-        replyInsights: null,
-      };
-    }
-
     room = createRoom({
       roomKey: effectiveNewRoomKey,
       displayName: params.roomKey || effectiveNewRoomKey,
@@ -432,17 +433,6 @@ async function processIncomingMessage(params: {
   const activeTone = room.toneProfileId ? getToneProfileById(room.toneProfileId) : null;
   const activeMemories = listPersonaMemories(room.id);
 
-  const aiResult = await generateKakaoReply({
-    room,
-    contextMessages,
-    incomingSender: params.senderName,
-    incomingText: params.messageText,
-    globalGuardrails: bridge.globalGuardrails,
-    myStatusNote: bridge.myStatusNote,
-    toneProfile: activeTone,
-    memories: activeMemories,
-  });
-
   // Safety checks: downgrade auto -> approval if quiet hours or sensitive keyword detected
   let effectiveMode: ReplyMode = room.replyMode;
   let downgradeReason: string | null = null;
@@ -463,20 +453,65 @@ async function processIncomingMessage(params: {
     }
   }
 
+  // Persist the incoming message BEFORE AI generation so chats always appear in the web room
+  const initialStatus =
+    effectiveMode === 'auto'
+      ? params.source === 'android'
+        ? 'pending_dispatch'
+        : 'auto_sent'
+      : 'pending_approval';
+  const incomingMessage = insertMessage({
+    roomId: room.id,
+    senderName: params.senderName,
+    direction: 'incoming',
+    content: params.messageText,
+    status: initialStatus,
+    source: params.source,
+  });
+
+  let aiResult: Awaited<ReturnType<typeof generateKakaoReply>>;
+  try {
+    aiResult = await generateKakaoReply({
+      room,
+      contextMessages,
+      incomingSender: params.senderName,
+      incomingText: params.messageText,
+      globalGuardrails: bridge.globalGuardrails,
+      myStatusNote: bridge.myStatusNote,
+      toneProfile: activeTone,
+      memories: activeMemories,
+    });
+  } catch (err) {
+    updateMessageStatus(incomingMessage.id, 'dispatch_failed');
+    throw err;
+  }
+
+  if (!aiResult.shouldReply) {
+    updateMessageStatus(incomingMessage.id, 'ignored');
+    return {
+      action: 'group_skipped' as const,
+      room: getRoomById(room.id)!,
+      incomingMessage: { ...incomingMessage, status: 'ignored' as const },
+      replyMessage: null,
+      replyMessages: [] as ChatMessage[],
+      replyBubbles: [] as string[],
+      scheduledDelayMs: 0,
+      bubbleIntervalMs: room.bubbleIntervalMs,
+      keepNotifRecord: room.keepNotifRecord,
+      downgradeReason: aiResult.groupSkipReason ?? null,
+      queueItem: null,
+      contextMessages,
+      modelUsed: aiResult.modelUsed,
+      latencyMs: Date.now() - startedAt,
+      replyInsights: aiResult.insights,
+    };
+  }
+
   if (effectiveMode === 'auto') {
     const scheduledDelayMs = computeRandomDelayMs(
       room.replyDelayMinSeconds,
       room.replyDelayMaxSeconds
     );
-    const initialStatus = params.source === 'android' ? 'pending_dispatch' : 'auto_sent';
-    const incomingMessage = insertMessage({
-      roomId: room.id,
-      senderName: params.senderName,
-      direction: 'incoming',
-      content: params.messageText,
-      status: initialStatus,
-      source: params.source,
-    });
 
     const replyMessages: ChatMessage[] = aiResult.replyBubbles.map((bubble, idx) =>
       insertMessage({
@@ -527,15 +562,6 @@ async function processIncomingMessage(params: {
   }
 
   // Approval mode (or safety-downgraded auto mode)
-  const incomingMessage = insertMessage({
-    roomId: room.id,
-    senderName: params.senderName,
-    direction: 'incoming',
-    content: params.messageText,
-    status: 'pending_approval',
-    source: params.source,
-  });
-
   const queueItem = createQueueItem({
     roomId: room.id,
     roomKey: room.roomKey,
@@ -566,18 +592,152 @@ async function processIncomingMessage(params: {
   };
 }
 
+const SESSION_SIGNING_SECRET =
+  (process.env.SESSION_SECRET ?? '').trim() || crypto.randomBytes(32).toString('hex');
+
+const OWNER_TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60;
+const AUTH_MAX_FAILS = 5;
+const AUTH_BLOCK_MS = 60_000;
+const authAttemptsByIp = new Map<string, { fails: number; blockedUntil: number }>();
+
+function getEnvAdminPasscode(): string {
+  return (process.env.ADMIN_ACCESS_CODE ?? '').trim();
+}
+
+function getAuthSetupState() {
+  const usesEnvPasscode = getEnvAdminPasscode().length > 0;
+  const setupRequired = !usesEnvPasscode && !hasAdminPasswordHash();
+  return { usesEnvPasscode, setupRequired };
+}
+
+function verifyOwnerPasscode(candidate: string): boolean {
+  const envCode = getEnvAdminPasscode();
+  if (envCode) {
+    const a = crypto.createHash('sha256').update(candidate).digest();
+    const b = crypto.createHash('sha256').update(envCode).digest();
+    return crypto.timingSafeEqual(a, b);
+  }
+  return verifyStoredAdminPassword(candidate);
+}
+
+function issueOwnerSessionToken(): string {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const payload = {
+    sub: 'owner',
+    ver: getOwnerAuthVersion(),
+    iat: nowSec,
+    exp: nowSec + OWNER_TOKEN_TTL_SECONDS,
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sigB64 = crypto
+    .createHmac('sha256', SESSION_SIGNING_SECRET)
+    .update(payloadB64)
+    .digest('base64url');
+  return `${payloadB64}.${sigB64}`;
+}
+
+function extractBearerToken(req: express.Request): string {
+  const authHeader = req.headers.authorization || '';
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
+  return match?.[1]?.trim() ?? '';
+}
+
+function verifyOwnerSessionToken(token: string): boolean {
+  if (!token) return false;
+  const dotIdx = token.indexOf('.');
+  if (dotIdx <= 0) return false;
+  const payloadB64 = token.slice(0, dotIdx);
+  const sigB64 = token.slice(dotIdx + 1);
+  if (!payloadB64 || !sigB64) return false;
+
+  const expectedSigB64 = crypto
+    .createHmac('sha256', SESSION_SIGNING_SECRET)
+    .update(payloadB64)
+    .digest('base64url');
+  const a = Buffer.from(sigB64, 'utf8');
+  const b = Buffer.from(expectedSigB64, 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return false;
+  }
+
+  try {
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+      sub?: unknown;
+      ver?: unknown;
+      exp?: unknown;
+    };
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (parsed.sub !== 'owner') return false;
+    if (typeof parsed.exp !== 'number' || parsed.exp <= nowSec) return false;
+    if (parsed.ver !== getOwnerAuthVersion()) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function getClientRateKey(req: express.Request): string {
+  return (req.ip || req.socket.remoteAddress || 'unknown').trim();
+}
+
+function checkRateLimit(req: express.Request, res: express.Response): boolean {
+  const key = getClientRateKey(req);
+  const entry = authAttemptsByIp.get(key);
+  if (!entry) return true;
+  if (entry.blockedUntil > Date.now()) {
+    const waitSec = Math.max(1, Math.ceil((entry.blockedUntil - Date.now()) / 1000));
+    res.status(429).json({
+      error: `비밀번호 입력 시도가 너무 많습니다. ${waitSec}초 후에 다시 시도해 주세요.`,
+    });
+    return false;
+  }
+  return true;
+}
+
+function recordAuthFailure(req: express.Request): void {
+  const key = getClientRateKey(req);
+  const existing = authAttemptsByIp.get(key);
+  const nextFails = (existing && existing.blockedUntil <= Date.now() ? existing.fails : 0) + 1;
+  authAttemptsByIp.set(key, {
+    fails: nextFails,
+    blockedUntil: nextFails >= AUTH_MAX_FAILS ? Date.now() + AUTH_BLOCK_MS : 0,
+  });
+}
+
+function clearAuthFailures(req: express.Request): void {
+  authAttemptsByIp.delete(getClientRateKey(req));
+}
+
 function requireAndroidBridgeAuth(
   req: express.Request,
   res: express.Response,
   next: express.NextFunction
 ): void {
-  const authHeader = req.headers.authorization || '';
-  const match = authHeader.match(/^Bearer\s+(.+)$/i);
-  const token = match?.[1] ?? '';
+  const token = extractBearerToken(req);
 
   if (!token || !verifyBridgeBearerToken(token)) {
     res.status(401).json({
       error: '유효하지 않은 브릿지 토큰입니다. 웹 대시보드의 [안드로이드 연동] 탭에서 토큰을 발급해 주세요.',
+    });
+    return;
+  }
+  next();
+}
+
+function requireOwnerAuth(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+): void {
+  const token = extractBearerToken(req);
+  if (!verifyOwnerSessionToken(token)) {
+    const { setupRequired, usesEnvPasscode } = getAuthSetupState();
+    res.status(401).json({
+      error: setupRequired
+        ? '최초 관리자 비밀번호 설정이 필요합니다.'
+        : '관리자 인증이 필요합니다. 비밀번호를 입력해 잠금을 해제해 주세요.',
+      setupRequired,
+      usesEnvPasscode,
     });
     return;
   }
@@ -591,6 +751,136 @@ async function startServer() {
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'talkrelay-studio' });
+  });
+
+  app.get('/api/auth/status', (req, res) => {
+    const { usesEnvPasscode, setupRequired } = getAuthSetupState();
+    const token = extractBearerToken(req);
+    const authenticated = !setupRequired && verifyOwnerSessionToken(token);
+    res.json({
+      authenticated,
+      setupRequired,
+      usesEnvPasscode,
+    });
+  });
+
+  app.post('/api/auth/setup', (req, res) => {
+    if (!checkRateLimit(req, res)) return;
+    const { usesEnvPasscode } = getAuthSetupState();
+    if (usesEnvPasscode) {
+      res.status(409).json({
+        error: '서버 환경 변수(ADMIN_ACCESS_CODE)가 이미 설정되어 있습니다. 해당 코드로 로그인해 주세요.',
+      });
+      return;
+    }
+
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const confirmPassword =
+      typeof req.body?.confirmPassword === 'string' ? req.body.confirmPassword : password;
+    if (password.length < 4 || password.length > 128) {
+      res.status(400).json({ error: '비밀번호는 4자 이상 128자 이하로 설정해 주세요.' });
+      return;
+    }
+    if (password !== confirmPassword) {
+      res.status(400).json({ error: '비밀번호 확인 값이 일치하지 않습니다.' });
+      return;
+    }
+
+    const claimed = claimAdminPasswordIfUnset(password);
+    if (!claimed) {
+      res.status(409).json({
+        error: '이미 관리자 비밀번호가 설정되어 있습니다. 기존 비밀번호로 잠금을 해제해 주세요.',
+      });
+      return;
+    }
+
+    clearAuthFailures(req);
+    const token = issueOwnerSessionToken();
+    res.status(201).json({
+      token,
+      status: {
+        authenticated: true,
+        setupRequired: false,
+        usesEnvPasscode: false,
+      },
+    });
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    if (!checkRateLimit(req, res)) return;
+    const { usesEnvPasscode, setupRequired } = getAuthSetupState();
+    if (setupRequired) {
+      res.status(409).json({
+        error: '아직 관리자 비밀번호가 설정되지 않았습니다. 먼저 비밀번호를 설정해 주세요.',
+        setupRequired: true,
+      });
+      return;
+    }
+
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (!password || !verifyOwnerPasscode(password)) {
+      recordAuthFailure(req);
+      res.status(401).json({ error: '비밀번호가 올바르지 않습니다.' });
+      return;
+    }
+
+    clearAuthFailures(req);
+    const token = issueOwnerSessionToken();
+    res.json({
+      token,
+      status: {
+        authenticated: true,
+        setupRequired: false,
+        usesEnvPasscode,
+      },
+    });
+  });
+
+  // Enforce authentication across ALL remaining /api/* routes:
+  // /api/kakao/* requires Android bridge bearer token; all dashboard endpoints require owner session token.
+  app.use('/api', (req, res, next) => {
+    if (req.path === '/kakao' || req.path.startsWith('/kakao/')) {
+      requireAndroidBridgeAuth(req, res, next);
+      return;
+    }
+    requireOwnerAuth(req, res, next);
+  });
+
+  app.post('/api/auth/logout', (_req, res) => {
+    bumpOwnerAuthVersion();
+    res.json({ ok: true });
+  });
+
+  app.post('/api/auth/change-password', (req, res) => {
+    if (getEnvAdminPasscode()) {
+      res.status(400).json({
+        error: '서버 환경 변수(ADMIN_ACCESS_CODE)가 적용 중이므로 서버 .env 파일에서 변경해 주세요.',
+      });
+      return;
+    }
+    const currentPassword =
+      typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+    const newPassword =
+      typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+    const confirmPassword =
+      typeof req.body?.confirmPassword === 'string' ? req.body.confirmPassword : newPassword;
+
+    if (!currentPassword || !verifyStoredAdminPassword(currentPassword)) {
+      res.status(401).json({ error: '현재 비밀번호가 올바르지 않습니다.' });
+      return;
+    }
+    if (newPassword.length < 4 || newPassword.length > 128) {
+      res.status(400).json({ error: '새 비밀번호는 4자 이상 128자 이하로 입력해 주세요.' });
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      res.status(400).json({ error: '새 비밀번호 확인 값이 일치하지 않습니다.' });
+      return;
+    }
+
+    updateAdminPasswordHash(newPassword);
+    const token = issueOwnerSessionToken();
+    res.json({ ok: true, token });
   });
 
   app.get('/api/bootstrap', (req, res) => {
@@ -1097,6 +1387,7 @@ async function startServer() {
       roomId: outcome.room?.id ?? null,
       roomKey: outcome.room?.roomKey ?? fallbackRoomKey,
       channelKey: outcome.room?.channelKey ?? fallbackChannelKey,
+      ...(outcome.downgradeReason ? { reason: outcome.downgradeReason } : {}),
     };
   };
 
@@ -1409,6 +1700,26 @@ async function startServer() {
       return;
     }
     res.json({ item });
+  });
+
+  app.delete('/api/queue/history', (_req, res) => {
+    const deletedCount = clearQueueHistory();
+    res.json({ ok: true, deletedCount });
+  });
+
+  app.delete('/api/logs', (_req, res) => {
+    const deletedCount = clearAllMessageLogs();
+    res.json({ ok: true, deletedCount });
+  });
+
+  app.delete('/api/logs/:id', (req, res) => {
+    const id = sanitizeString(req.params.id, 64);
+    const ok = deleteSingleLogMessage(id);
+    if (!ok) {
+      res.status(404).json({ error: '로그 항목을 찾을 수 없습니다.' });
+      return;
+    }
+    res.json({ ok: true });
   });
 
   // Tone Profile (My Tone Learning) Endpoints
@@ -1939,6 +2250,10 @@ async function startServer() {
       req.body?.ignoreMediaOnlyNotifications !== undefined
         ? Boolean(req.body.ignoreMediaOnlyNotifications)
         : undefined;
+    const burstDebounceMs =
+      req.body?.burstDebounceMs !== undefined
+        ? clampInt(req.body.burstDebounceMs, 0, 15000, 3200)
+        : undefined;
 
     updateBridgeSettings({
       globalGuardrails,
@@ -1951,8 +2266,13 @@ async function startServer() {
       myStatusNote,
       sensitiveKeywords,
       ignoreMediaOnlyNotifications,
+      burstDebounceMs,
     });
     res.json({ bridge: getBridgeSettings(resolveAppUrl(req)) });
+  });
+
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: '존재하지 않는 API 경로입니다.' });
   });
 
   // Frontend Serving (Vite dev middleware in dev, dist/ in production)

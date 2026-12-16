@@ -58,8 +58,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tabLayout: TabLayout
     private lateinit var statusBannerText: TextView
     private lateinit var masterSwitch: SwitchMaterial
-    private lateinit var collectBannerText: TextView
-    private lateinit var collectSwitch: SwitchMaterial
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var currentTabIndex = 0
 
@@ -141,29 +139,6 @@ class MainActivity : AppCompatActivity() {
         }
         powerBar.addView(statusBannerText)
         powerBar.addView(masterSwitch)
-
-        val collectBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(20), dp(2), dp(20), dp(6))
-            setBackgroundColor(Color.WHITE)
-        }
-        collectBannerText = TextView(this).apply {
-            textSize = 12f
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        collectSwitch = SwitchMaterial(this).apply {
-            isChecked = store.isCollectModeEnabled()
-            setOnCheckedChangeListener { _, isChecked ->
-                store.setCollectModeEnabled(isChecked)
-                updatePowerBannerUi()
-                if (currentTabIndex == 3) {
-                    renderCurrentTab()
-                }
-            }
-        }
-        collectBar.addView(collectBannerText)
-        collectBar.addView(collectSwitch)
         updatePowerBannerUi()
 
         tabLayout = TabLayout(this).apply {
@@ -208,7 +183,6 @@ class MainActivity : AppCompatActivity() {
 
         root.addView(header)
         root.addView(powerBar)
-        root.addView(collectBar)
         root.addView(tabLayout)
         root.addView(divider)
         root.addView(mainScroll)
@@ -228,12 +202,6 @@ class MainActivity : AppCompatActivity() {
             powerBar.setPadding(
                 dp(20) + bars.left,
                 dp(4),
-                dp(20) + bars.right,
-                dp(2)
-            )
-            collectBar.setPadding(
-                dp(20) + bars.left,
-                dp(2),
                 dp(20) + bars.right,
                 dp(6)
             )
@@ -301,19 +269,6 @@ class MainActivity : AppCompatActivity() {
             } else {
                 statusBannerText.text = "⏸ 일시정지됨 (카톡 알림 감지 중단)"
                 statusBannerText.setTextColor(Color.parseColor("#B45309"))
-            }
-        }
-        val collectOn = store.isCollectModeEnabled()
-        if (::collectSwitch.isInitialized && collectSwitch.isChecked != collectOn) {
-            collectSwitch.isChecked = collectOn
-        }
-        if (::collectBannerText.isInitialized) {
-            if (collectOn) {
-                collectBannerText.text = "수집 모드 ON · 새 방 자동 등록"
-                collectBannerText.setTextColor(Color.parseColor("#334155"))
-            } else {
-                collectBannerText.text = "수집 모드 OFF · 미등록 방 제외"
-                collectBannerText.setTextColor(Color.parseColor("#64748B"))
             }
         }
     }
@@ -803,14 +758,13 @@ class MainActivity : AppCompatActivity() {
         contentContainer.addView(appEnabledCard)
 
         val behaviorCard = makeCardContainer()
-        behaviorCard.addView(makeHeading("실사용 편의 · 수집 모드 · 안전 설정"))
-        val collectCheck = CheckBox(this).apply {
-            text = "수집 모드 (OFF 시 미등록 새 대화방을 페르소나 목록에 자동 추가하지 않음)"
-            isChecked = store.isCollectModeEnabled()
-            textSize = 13f
-            setTextColor(Color.parseColor("#334155"))
-            setPadding(0, dp(4), 0, dp(4))
-        }
+        behaviorCard.addView(makeHeading("실사용 편의 · 새 방 기본값 · 안전 설정"))
+        val unknownModeGroup = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
+        val rUnknownOff = RadioButton(this).apply { id = View.generateViewId(); text = "끄기 (기록만 · 권장)" }
+        val rUnknownApproval = RadioButton(this).apply { id = View.generateViewId(); text = "승인 대기" }
+        unknownModeGroup.addView(rUnknownOff)
+        unknownModeGroup.addView(rUnknownApproval)
+        unknownModeGroup.check(if (store.getUnknownRoomMode() == "approval") rUnknownApproval.id else rUnknownOff.id)
         val keepNotifGlobalCheck = CheckBox(this).apply {
             text = "자동 답장 후에도 모바일 상단 알림창에 카톡 기록 남기기"
             isChecked = store.isKeepNotifRecordGlobal()
@@ -819,12 +773,50 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(4), 0, dp(4))
         }
         val debounceCheck = CheckBox(this).apply {
-            text = "대답 텀 동안 연속 카톡이 오면 묶어서 한 번에 답장하기"
+            text = "연속 카톡이 연달아 오면 묶어서 한 번에 답장하기 (디바운스)"
             isChecked = store.isDebounceEnabled()
             textSize = 13f
             setTextColor(Color.parseColor("#334155"))
             setPadding(0, dp(4), 0, dp(4))
         }
+        val debounceRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(2), 0, dp(6))
+        }
+        val debounceMsInput = createStyledInput(
+            store.getDebounceDelayMs().toString(),
+            "3200"
+        ).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            layoutParams = LinearLayout.LayoutParams(dp(96), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(8)
+            }
+        }
+        val debounceUnitText = TextView(this).apply {
+            text = "ms (300~15000)"
+            textSize = 12f
+            setTextColor(Color.parseColor("#64748B"))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(8) }
+        }
+        val presetBtn15 = createStyledButton("1.5초", isPrimary = false) {
+            debounceMsInput.setText("1500")
+        }
+        val presetBtn32 = createStyledButton("3.2초", isPrimary = false) {
+            debounceMsInput.setText("3200")
+        }
+        val presetBtn50 = createStyledButton("5초", isPrimary = false) {
+            debounceMsInput.setText("5000")
+        }
+        debounceRow.addView(debounceMsInput)
+        debounceRow.addView(debounceUnitText)
+        debounceRow.addView(presetBtn15, buttonGapParams())
+        debounceRow.addView(presetBtn32, buttonGapParams())
+        debounceRow.addView(presetBtn50)
+
         val ignoreMediaCheck = CheckBox(this).apply {
             text = "사진·이모티콘·삭제 메시지 전용 알림은 답장하지 않고 무시"
             isChecked = store.isIgnoreMediaOnly()
@@ -867,9 +859,14 @@ class MainActivity : AppCompatActivity() {
             "민감 키워드 (쉼표 구분: 계좌,송금,이체,비밀번호,인증번호,신분증,급해)"
         )
         val saveBehaviorBtn = createStyledButton("편의 · 안전 설정 저장", isPrimary = true) {
-            store.setCollectModeEnabled(collectCheck.isChecked)
+            store.setUnknownRoomMode(if (unknownModeGroup.checkedRadioButtonId == rUnknownApproval.id) "approval" else "off")
             store.setKeepNotifRecordGlobal(keepNotifGlobalCheck.isChecked)
             store.setDebounceEnabled(debounceCheck.isChecked)
+            val parsedDebounceMs = debounceMsInput.text.toString().trim().toLongOrNull()
+                ?.coerceIn(300L, 15000L)
+                ?: LocalStore.DEFAULT_DEBOUNCE_DELAY_MS
+            store.setDebounceDelayMs(parsedDebounceMs)
+            debounceMsInput.setText(parsedDebounceMs.toString())
             store.setIgnoreMediaOnly(ignoreMediaCheck.isChecked)
             store.setMyStatusNote(statusNoteInput.text.toString().trim())
             store.setQuietHoursEnabled(quietCheck.isChecked)
@@ -879,11 +876,18 @@ class MainActivity : AppCompatActivity() {
             store.setQuietHoursEnd(endStr)
             store.setSensitiveKeywords(sensitiveInput.text.toString().trim())
             updatePowerBannerUi()
-            Toast.makeText(this@MainActivity, "실사용 편의·안전 설정을 저장했습니다.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(
+                this@MainActivity,
+                "설정을 저장했습니다 (디바운스 ${parsedDebounceMs}ms).",
+                Toast.LENGTH_SHORT
+            ).show()
         }
-        behaviorCard.addView(collectCheck)
+        behaviorCard.addView(makeLabel("새 대화방 자동 추가 시 기본 응답 모드"))
+        behaviorCard.addView(unknownModeGroup)
         behaviorCard.addView(keepNotifGlobalCheck)
         behaviorCard.addView(debounceCheck)
+        behaviorCard.addView(makeLabel("연속 입력 대기 시간 · 디바운스 (ms)"))
+        behaviorCard.addView(debounceRow)
         behaviorCard.addView(ignoreMediaCheck)
         behaviorCard.addView(makeLabel("내 현재 상태 메모 (AI 프롬프트 반영)"))
         behaviorCard.addView(statusNoteInput)
@@ -1034,6 +1038,9 @@ class MainActivity : AppCompatActivity() {
 
         val debugCard = makeCardContainer()
         debugCard.addView(makeHeading("최근 감지된 카톡 알림 구조 (단톡방/1:1 확인용)"))
+        debugCard.addView(
+            makeBody("※ '서버 Nms'는 AI 분석·응답 생성 소요시간이며, 설정한 대답 텀(초)은 응답 후 남은 시간만 추가 대기합니다.")
+        )
         val debugText = store.getNotifDebugLogs()
         debugCard.addView(makeBody(debugText))
         val debugBtns = LinearLayout(this).apply {
@@ -1047,10 +1054,17 @@ class MainActivity : AppCompatActivity() {
         }
         val clearDebugBtn = createStyledButton("로그 지우기", isPrimary = false) {
             store.clearNotifDebugLogs()
+            Toast.makeText(this@MainActivity, "감지 로그를 지웠습니다.", Toast.LENGTH_SHORT).show()
+            renderCurrentTab()
+        }
+        val clearRoomsHistBtn = createStyledButton("방 감지 기록 지우기", isPrimary = false) {
+            store.clearRecentNotifRooms()
+            Toast.makeText(this@MainActivity, "최근 감지된 방 기록을 지웠습니다.", Toast.LENGTH_SHORT).show()
             renderCurrentTab()
         }
         debugBtns.addView(copyDebugBtn, buttonGapParams())
-        debugBtns.addView(clearDebugBtn)
+        debugBtns.addView(clearDebugBtn, buttonGapParams())
+        debugBtns.addView(clearRoomsHistBtn)
         debugCard.addView(debugBtns)
         contentContainer.addView(debugCard)
     }
@@ -1237,10 +1251,10 @@ class MainActivity : AppCompatActivity() {
         modeGroup.addView(rAuto)
         modeGroup.addView(rApproval)
         modeGroup.addView(rOff)
-        when (existing?.replyMode ?: "approval") {
+        when (existing?.replyMode ?: "off") {
             "auto" -> modeGroup.check(rAuto.id)
-            "off" -> modeGroup.check(rOff.id)
-            else -> modeGroup.check(rApproval.id)
+            "approval" -> modeGroup.check(rApproval.id)
+            else -> modeGroup.check(rOff.id)
         }
 
         val typeGroup = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }

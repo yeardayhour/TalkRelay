@@ -13,6 +13,7 @@ import {
   Smartphone,
   X,
 } from 'lucide-react';
+import { apiFetch } from '../lib/api.ts';
 import type {
   BridgeSettings,
   ChatMessage,
@@ -42,7 +43,6 @@ interface SimulatorViewProps {
     correctedReply: string,
     incomingText?: string
   ) => Promise<{ learnedToneName: string | null }>;
-  onSaveBridgeSettings: (patch: { collectUnknownRooms?: boolean }) => Promise<void>;
   onSimulated: (result: IncomingSimulationResult) => void;
   onGoToQueue: () => void;
   onGoToTones: () => void;
@@ -85,7 +85,6 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
   onLearnRoomMemory,
   onDeleteMessage,
   onCorrectMessage,
-  onSaveBridgeSettings,
   onSimulated,
   onGoToQueue,
   onGoToTones,
@@ -171,7 +170,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
 
     let active = true;
     setLoadingMessages(true);
-    fetch(`api/rooms/${encodeURIComponent(selectedRoom.id)}/messages`)
+    apiFetch(`api/rooms/${encodeURIComponent(selectedRoom.id)}/messages`)
       .then(async (res) => {
         if (!res.ok) throw new Error('대화 이력을 불러오지 못했습니다.');
         return res.json();
@@ -212,7 +211,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
     setSending(true);
     setError(null);
     try {
-      const res = await fetch('api/simulator/incoming', {
+      const res = await apiFetch('api/simulator/incoming', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -322,11 +321,12 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
     if (targetType === 'existing' && !selectedRoom) return;
     if (targetType === 'unknown' && !unknownRoomKey.trim()) return;
 
+    const debounceFloorMs = Math.max(0, bridge.burstDebounceMs ?? 3200);
     const shouldUseDelay =
       simulateDelay &&
       targetType === 'existing' &&
       selectedRoom?.replyMode === 'auto' &&
-      selectedRoom.replyDelayMaxSeconds > 0;
+      (selectedRoom.replyDelayMaxSeconds > 0 || debounceFloorMs > 0);
 
     setMessageText('');
     setError(null);
@@ -356,7 +356,8 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
 
     const minMs = Math.max(0, selectedRoom!.replyDelayMinSeconds) * 1000;
     const maxMs = Math.max(minMs, selectedRoom!.replyDelayMaxSeconds * 1000);
-    const targetWaitMs = Math.round(minMs + Math.random() * (maxMs - minMs));
+    const configuredReplyMs = Math.round(minMs + Math.random() * (maxMs - minMs));
+    const targetWaitMs = Math.max(debounceFloorMs, configuredReplyMs);
 
     if (targetWaitMs <= 0) {
       flushBurstNow();
@@ -478,28 +479,11 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
             실시간 카톡 알림 시뮬레이터
           </h1>
           <p className="mt-1 text-sm text-slate-600">
-            대답 텀, 한 줄씩 연속 말풍선 전송, 최대 200건 맥락 기억, 수집 모드 ON/OFF를 바로 써보고 검증합니다.
+            대답 텀, 한 줄씩 연속 말풍선 전송, 최대 200건 맥락 기억, 새 방 자동 등록(기본 끄기)을 바로 써보고 검증합니다.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          {/* Quick Collect Mode Toggle */}
-          <div className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5">
-            <span className="text-xs font-semibold text-slate-600">수집 모드</span>
-            <button
-              type="button"
-              onClick={() =>
-                onSaveBridgeSettings({ collectUnknownRooms: !bridge.collectUnknownRooms })
-              }
-              className={`rounded px-2 py-0.5 text-xs font-semibold transition-colors whitespace-nowrap ${
-                bridge.collectUnknownRooms
-                  ? 'bg-emerald-600 text-white'
-                  : 'bg-slate-200 text-slate-700'
-              }`}
-            >
-              {bridge.collectUnknownRooms ? 'ON' : 'OFF'}
-            </button>
-          </div>
 
           <div className="inline-flex rounded-lg bg-slate-100 p-1">
             <button
@@ -570,7 +554,8 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                     미등록 새 방 테스트: {unknownRoomKey || '(이름 입력)'}
                   </h2>
                   <p className="text-xs text-slate-500">
-                    현재 수집 모드 {bridge.collectUnknownRooms ? 'ON (페르소나에 자동 추가됨)' : 'OFF (수집 안 됨 · 무시됨)'}
+                    페르소나 목록에 자동 추가 · 기본 모드:{' '}
+                    {bridge.defaultUnknownRoomMode === 'approval' ? '승인 대기함' : '끄기 (기록만)'}
                   </p>
                 </div>
               ) : selectedRoom ? (
@@ -650,7 +635,8 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                     등록되지 않은 카톡방 알림 시뮬레이션
                   </h3>
                   <p className="mt-1 text-xs text-slate-600">
-                    수집 모드가 <strong>ON</strong>이면 새 대화방이 자동 수집되어 페르소나 목록에 등록되고, <strong>OFF</strong>이면 자동 수집되지 않고 미수집 기록으로만 남습니다.
+                    감지된 새 대화방은 별도 제외 목록 없이 바로 <strong>페르소나 목록에 자동 추가</strong>되며, 기본 응답 설정은{' '}
+                    <strong>{bridge.defaultUnknownRoomMode === 'approval' ? '승인 모드' : '끄기 (기록만)'}</strong>로 시작합니다.
                   </p>
                 </div>
 
@@ -869,7 +855,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                     <>
                       <Slash className="h-4 w-4 text-slate-500" aria-hidden="true" />
                       <span className="font-medium text-slate-700">
-                        수집 모드 OFF 상태라 미등록 방이 페르소나에 추가되지 않았습니다
+                        미등록 방이 기록 전용으로 처리되었습니다
                       </span>
                     </>
                   )}
@@ -878,6 +864,15 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                       <Slash className="h-4 w-4 text-slate-500" aria-hidden="true" />
                       <span className="font-medium text-slate-700">
                         호출 키워드가 포함되지 않아 답장하지 않고 기억만 저장했습니다
+                      </span>
+                    </>
+                  )}
+                  {lastResult.action === 'group_skipped' && (
+                    <>
+                      <Slash className="h-4 w-4 text-slate-500" aria-hidden="true" />
+                      <span className="font-medium text-slate-700">
+                        단톡방 맥락 판단: 다른 사람끼리의 대화라 답장하지 않고 기억만 저장했습니다
+                        {lastResult.downgradeReason ? ` (${lastResult.downgradeReason})` : ''}
                       </span>
                     </>
                   )}
@@ -960,6 +955,14 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                       )
                     </span>
                   </div>
+                  {lastResult.replyInsights.webSearchQuery && (
+                    <div>
+                      <span className="font-semibold text-slate-900">웹 검색 보강:</span>{' '}
+                      <span className="text-amber-800">
+                        &ldquo;{lastResult.replyInsights.webSearchQuery}&rdquo; 배경 사실 1줄 참고
+                      </span>
+                    </div>
+                  )}
                   <div className="text-slate-500">
                     2단계 말투 채점:{' '}
                     {lastResult.replyInsights.candidateCount

@@ -7,12 +7,15 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertCircle, RefreshCw } from 'lucide-react';
 import { AndroidStudioView } from './components/AndroidStudioView.tsx';
 import { ApprovalQueueView } from './components/ApprovalQueueView.tsx';
+import { OwnerLockScreen } from './components/OwnerLockScreen.tsx';
 import { RoomModal } from './components/RoomModal.tsx';
 import { RoomsPersonaView } from './components/RoomsPersonaView.tsx';
 import { SimulatorView } from './components/SimulatorView.tsx';
 import { ToneLearningView } from './components/ToneLearningView.tsx';
 import { TopNav, type ActiveTab } from './components/TopNav.tsx';
+import { apiFetch, setOwnerToken, setUnauthorizedListener } from './lib/api.ts';
 import type {
+  AuthStatusPayload,
   BootstrapPayload,
   BridgeSettings,
   ChatMessage,
@@ -25,17 +28,22 @@ import type {
   ToneConversationPair,
   ToneProfile,
   ToneSettings,
-  UncollectedDetection,
 } from './types.ts';
 
 export default function App() {
+  const [authChecked, setAuthChecked] = useState(false);
+  const [authStatus, setAuthStatus] = useState<AuthStatusPayload>({
+    authenticated: false,
+    setupRequired: false,
+    usesEnvPasscode: false,
+  });
+
   const [activeTab, setActiveTab] = useState<ActiveTab>('simulator');
   const [rooms, setRooms] = useState<Room[]>([]);
   const [queue, setQueue] = useState<QueueItem[]>([]);
   const [logs, setLogs] = useState<ChatMessage[]>([]);
   const [tones, setTones] = useState<ToneProfile[]>([]);
   const [memories, setMemories] = useState<PersonaMemory[]>([]);
-  const [uncollected, setUncollected] = useState<UncollectedDetection[]>([]);
   const [bridge, setBridge] = useState<BridgeSettings | null>(null);
   const [selectedRoomId, setSelectedRoomId] = useState<string>('');
   const [loading, setLoading] = useState(true);
@@ -44,12 +52,41 @@ export default function App() {
   const [modalOpen, setModalOpen] = useState(false);
   const [editingRoom, setEditingRoom] = useState<Room | null>(null);
 
+  const refreshAuthStatus = useCallback(async () => {
+    try {
+      const res = await apiFetch('api/auth/status');
+      if (res.ok) {
+        const status = (await res.json()) as AuthStatusPayload;
+        setAuthStatus(status);
+      }
+    } finally {
+      setAuthChecked(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    setUnauthorizedListener((setupRequired) => {
+      setAuthStatus((prev) => ({
+        authenticated: false,
+        setupRequired: setupRequired ?? prev.setupRequired,
+        usesEnvPasscode: prev.usesEnvPasscode,
+      }));
+      setBridge(null);
+      setRooms([]);
+      setQueue([]);
+      setLogs([]);
+    });
+    void refreshAuthStatus();
+    return () => setUnauthorizedListener(null);
+  }, [refreshAuthStatus]);
+
   const loadBootstrap = useCallback(async (silent = false) => {
+    if (!authStatus.authenticated) return;
     if (!silent) {
       setLoadError(null);
     }
     try {
-      const res = await fetch('api/bootstrap');
+      const res = await apiFetch('api/bootstrap');
       if (!res.ok) {
         throw new Error('서버 데이터를 불러오지 못했습니다.');
       }
@@ -59,7 +96,6 @@ export default function App() {
       setLogs(data.logs);
       setTones(data.tones || []);
       setMemories(data.memories || []);
-      setUncollected(data.uncollected || []);
       setBridge(data.bridge);
       setSelectedRoomId((prev) => {
         if (prev && data.rooms.some((r) => r.id === prev)) return prev;
@@ -74,9 +110,11 @@ export default function App() {
         setLoading(false);
       }
     }
-  }, []);
+  }, [authStatus.authenticated]);
 
   useEffect(() => {
+    if (!authStatus.authenticated) return;
+    setLoading(true);
     void loadBootstrap(false);
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
@@ -84,7 +122,31 @@ export default function App() {
       }
     }, 4000);
     return () => window.clearInterval(timer);
-  }, [loadBootstrap]);
+  }, [authStatus.authenticated, loadBootstrap]);
+
+  const handleAuthenticated = (token: string, status: AuthStatusPayload) => {
+    setOwnerToken(token);
+    setAuthStatus(status);
+    setLoading(true);
+  };
+
+  const handleLockDashboard = async () => {
+    try {
+      await apiFetch('api/auth/logout', { method: 'POST' });
+    } catch {
+      // Ignore network errors on lock
+    }
+    setOwnerToken(null);
+    setAuthStatus((prev) => ({
+      ...prev,
+      authenticated: false,
+      setupRequired: false,
+    }));
+    setBridge(null);
+    setRooms([]);
+    setQueue([]);
+    setLogs([]);
+  };
 
   const pendingCount = useMemo(
     () => queue.filter((q) => q.status === 'pending').length,
@@ -111,7 +173,7 @@ export default function App() {
   }) => {
     const isEdit = Boolean(payload.id);
     const url = isEdit ? `api/rooms/${encodeURIComponent(payload.id!)}` : 'api/rooms';
-    const res = await fetch(url, {
+    const res = await apiFetch(url, {
       method: isEdit ? 'PATCH' : 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -127,7 +189,7 @@ export default function App() {
   };
 
   const handleChangeRoomMode = async (roomId: string, mode: ReplyMode) => {
-    const res = await fetch(`api/rooms/${encodeURIComponent(roomId)}`, {
+    const res = await apiFetch(`api/rooms/${encodeURIComponent(roomId)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ replyMode: mode }),
@@ -140,7 +202,7 @@ export default function App() {
   };
 
   const handleChangeRoomTone = async (roomId: string, toneProfileId: string | null) => {
-    const res = await fetch(`api/rooms/${encodeURIComponent(roomId)}`, {
+    const res = await apiFetch(`api/rooms/${encodeURIComponent(roomId)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ toneProfileId }),
@@ -153,7 +215,7 @@ export default function App() {
   };
 
   const handleClearMemory = async (roomId: string) => {
-    const res = await fetch(`api/rooms/${encodeURIComponent(roomId)}/messages`, {
+    const res = await apiFetch(`api/rooms/${encodeURIComponent(roomId)}/messages`, {
       method: 'DELETE',
     });
     if (!res.ok) {
@@ -163,7 +225,7 @@ export default function App() {
   };
 
   const handleDeleteMessage = async (roomId: string, messageId: string) => {
-    const res = await fetch(
+    const res = await apiFetch(
       `api/rooms/${encodeURIComponent(roomId)}/messages/${encodeURIComponent(messageId)}`,
       { method: 'DELETE' }
     );
@@ -179,7 +241,7 @@ export default function App() {
     correctedReply: string,
     incomingText?: string
   ): Promise<{ learnedToneName: string | null }> => {
-    const res = await fetch(
+    const res = await apiFetch(
       `api/rooms/${encodeURIComponent(roomId)}/messages/${encodeURIComponent(messageId)}/correct`,
       {
         method: 'POST',
@@ -196,7 +258,7 @@ export default function App() {
   };
 
   const handleDeleteRoom = async (roomId: string) => {
-    const res = await fetch(`api/rooms/${encodeURIComponent(roomId)}`, {
+    const res = await apiFetch(`api/rooms/${encodeURIComponent(roomId)}`, {
       method: 'DELETE',
     });
     if (!res.ok) {
@@ -210,7 +272,7 @@ export default function App() {
     finalReply: string,
     learnFromEdit = true
   ): Promise<{ learnedToneName: string | null }> => {
-    const res = await fetch(`api/queue/${encodeURIComponent(id)}/approve`, {
+    const res = await apiFetch(`api/queue/${encodeURIComponent(id)}/approve`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ finalReply, learnFromEdit }),
@@ -222,7 +284,7 @@ export default function App() {
   };
 
   const handleRegenerateQueue = async (id: string, extraInstruction?: string) => {
-    const res = await fetch(`api/queue/${encodeURIComponent(id)}/regenerate`, {
+    const res = await apiFetch(`api/queue/${encodeURIComponent(id)}/regenerate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ extraInstruction }),
@@ -233,7 +295,7 @@ export default function App() {
   };
 
   const handleDismissQueue = async (id: string) => {
-    const res = await fetch(`api/queue/${encodeURIComponent(id)}/dismiss`, {
+    const res = await apiFetch(`api/queue/${encodeURIComponent(id)}/dismiss`, {
       method: 'POST',
     });
     const data = await res.json();
@@ -242,7 +304,7 @@ export default function App() {
   };
 
   const handleSimulateDispatch = async (id: string) => {
-    const res = await fetch(`api/queue/${encodeURIComponent(id)}/simulate-dispatch`, {
+    const res = await apiFetch(`api/queue/${encodeURIComponent(id)}/simulate-dispatch`, {
       method: 'POST',
     });
     const data = await res.json();
@@ -251,7 +313,7 @@ export default function App() {
   };
 
   const handleRotateToken = async () => {
-    const res = await fetch('api/bridge/token', { method: 'POST' });
+    const res = await apiFetch('api/bridge/token', { method: 'POST' });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || '토큰 발급에 실패했습니다.');
     setBridge(data.bridge);
@@ -269,8 +331,9 @@ export default function App() {
     myStatusNote?: string;
     sensitiveKeywords?: string;
     ignoreMediaOnlyNotifications?: boolean;
+    burstDebounceMs?: number;
   }) => {
-    const res = await fetch('api/bridge/settings', {
+    const res = await apiFetch('api/bridge/settings', {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
@@ -280,18 +343,26 @@ export default function App() {
     setBridge(data.bridge);
   };
 
-  const handleCollectUncollected = async (id: string) => {
-    const res = await fetch(`api/uncollected/${encodeURIComponent(id)}/collect`, {
-      method: 'POST',
-    });
-    if (!res.ok) throw new Error('대화방 등록에 실패했습니다.');
+  const handleDeleteLog = async (id: string) => {
+    const res = await apiFetch(`api/logs/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    if (!res.ok) throw new Error('로그 삭제에 실패했습니다.');
     await loadBootstrap();
   };
 
-  const handleClearUncollected = async () => {
-    const res = await fetch('api/uncollected', { method: 'DELETE' });
-    if (!res.ok) throw new Error('미수집 기록 삭제에 실패했습니다.');
+  const handleClearLogs = async (): Promise<number> => {
+    const res = await apiFetch('api/logs', { method: 'DELETE' });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || '로그 비우기에 실패했습니다.');
     await loadBootstrap();
+    return Number(data.deletedCount ?? 0);
+  };
+
+  const handleClearQueueHistory = async (): Promise<number> => {
+    const res = await apiFetch('api/queue/history', { method: 'DELETE' });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || '처리 기록 비우기에 실패했습니다.');
+    await loadBootstrap();
+    return Number(data.deletedCount ?? 0);
   };
 
   const handleSaveTone = async (payload: {
@@ -306,7 +377,7 @@ export default function App() {
   }): Promise<ToneProfile> => {
     const isEdit = Boolean(payload.id);
     const url = isEdit ? `api/tones/${encodeURIComponent(payload.id!)}` : 'api/tones';
-    const res = await fetch(url, {
+    const res = await apiFetch(url, {
       method: isEdit ? 'PATCH' : 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -320,7 +391,7 @@ export default function App() {
   };
 
   const handleDeleteTone = async (id: string) => {
-    const res = await fetch(`api/tones/${encodeURIComponent(id)}`, {
+    const res = await apiFetch(`api/tones/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     });
     if (!res.ok) {
@@ -331,7 +402,7 @@ export default function App() {
   };
 
   const handleApplyToneToAllRooms = async (id: string): Promise<number> => {
-    const res = await fetch(`api/tones/${encodeURIComponent(id)}/apply-all`, {
+    const res = await apiFetch(`api/tones/${encodeURIComponent(id)}/apply-all`, {
       method: 'POST',
     });
     const data = await res.json();
@@ -349,7 +420,7 @@ export default function App() {
     fact: string;
     keywords: string[];
   }) => {
-    const res = await fetch('api/memories', {
+    const res = await apiFetch('api/memories', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -369,7 +440,7 @@ export default function App() {
       keywords: string[];
     }>
   ) => {
-    const res = await fetch(`api/memories/${encodeURIComponent(id)}`, {
+    const res = await apiFetch(`api/memories/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
@@ -380,7 +451,7 @@ export default function App() {
   };
 
   const handleDeleteMemory = async (id: string) => {
-    const res = await fetch(`api/memories/${encodeURIComponent(id)}`, {
+    const res = await apiFetch(`api/memories/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     });
     if (!res.ok) throw new Error('기억 삭제에 실패했습니다.');
@@ -390,7 +461,7 @@ export default function App() {
   const handleLearnRoomMemory = async (
     roomId: string
   ): Promise<{ inserted: number; updated: number }> => {
-    const res = await fetch(`api/rooms/${encodeURIComponent(roomId)}/learn-memory`, {
+    const res = await apiFetch(`api/rooms/${encodeURIComponent(roomId)}/learn-memory`, {
       method: 'POST',
     });
     const data = await res.json();
@@ -406,6 +477,29 @@ export default function App() {
     };
   };
 
+  if (!authChecked) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-50 px-6">
+        <div className="w-full max-w-sm space-y-3 rounded-2xl border border-slate-200 bg-white p-6">
+          <div className="h-5 w-1/2 animate-pulse rounded bg-slate-200" />
+          <div className="h-4 w-full animate-pulse rounded bg-slate-100" />
+          <div className="h-10 w-full animate-pulse rounded-lg bg-slate-100" />
+        </div>
+      </div>
+    );
+  }
+
+  if (!authStatus.authenticated) {
+    return (
+      <OwnerLockScreen
+        setupRequired={authStatus.setupRequired}
+        usesEnvPasscode={authStatus.usesEnvPasscode}
+        onAuthenticated={handleAuthenticated}
+        onRefreshStatus={refreshAuthStatus}
+      />
+    );
+  }
+
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
       <TopNav
@@ -416,6 +510,7 @@ export default function App() {
           setEditingRoom(null);
           setModalOpen(true);
         }}
+        onLock={() => void handleLockDashboard()}
       />
 
       <main className="mx-auto max-w-[1360px] px-6 py-8">
@@ -462,7 +557,6 @@ export default function App() {
                 onLearnRoomMemory={handleLearnRoomMemory}
                 onDeleteMessage={handleDeleteMessage}
                 onCorrectMessage={handleCorrectMessage}
-                onSaveBridgeSettings={handleSaveBridgeSettings}
                 onSimulated={() => {
                   loadBootstrap();
                 }}
@@ -479,6 +573,9 @@ export default function App() {
                 onRegenerate={handleRegenerateQueue}
                 onDismiss={handleDismissQueue}
                 onSimulateDispatch={handleSimulateDispatch}
+                onDeleteLog={handleDeleteLog}
+                onClearLogs={handleClearLogs}
+                onClearHistory={handleClearQueueHistory}
                 onGoToSimulator={() => setActiveTab('simulator')}
               />
             )}
@@ -488,7 +585,7 @@ export default function App() {
                 rooms={rooms}
                 tones={tones}
                 bridge={bridge}
-                uncollected={uncollected}
+                usesEnvPasscode={authStatus.usesEnvPasscode}
                 onNewRoom={() => {
                   setEditingRoom(null);
                   setModalOpen(true);
@@ -506,8 +603,6 @@ export default function App() {
                 }}
                 onGoToTones={() => setActiveTab('tones')}
                 onSaveBridgeSettings={handleSaveBridgeSettings}
-                onCollectUncollected={handleCollectUncollected}
-                onClearUncollected={handleClearUncollected}
               />
             )}
 

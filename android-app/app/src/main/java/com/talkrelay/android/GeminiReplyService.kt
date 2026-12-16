@@ -53,6 +53,9 @@ object GeminiReplyService {
         Regex("미친놈"),
         Regex("꺼져"),
         Regex("개맞을"),
+        Regex("쌉소리"),
+        Regex("개소리"),
+        Regex("닥쳐"),
         Regex("씨발"),
         Regex("시발"),
         Regex("ㅅㅂ"),
@@ -63,6 +66,37 @@ object GeminiReplyService {
         Regex("새끼"),
         Regex("새기")
     )
+
+    private val ROUGH_SLANG_REGEXES = listOf(
+        Regex("쌉소리"),
+        Regex("개소리"),
+        Regex("닥쳐"),
+        Regex("꺼져"),
+        Regex("지랄"),
+        Regex("미친"),
+        Regex("개웃"),
+        Regex("개빡"),
+        Regex("개같"),
+        Regex("병맛"),
+        Regex("존나"),
+        Regex("ㅈㄴ")
+    )
+
+    private val EUMSEUM_ENDING_REGEX =
+        Regex("(?:[임함음됨봄감줌]|ㄹㅇ임|배신임|소리임|거임|건임)[ㅋㅎㅠㅜ?!.~;\\s]*$")
+
+    private fun isPartnerRoom(room: RoomConfig): Boolean {
+        return Regex("(?:연인|애인|여친|남친|여자친구|남자친구|자기야|여보|다정|달달|사랑|커플|아내|남편)")
+            .containsMatchIn(room.personaPrompt)
+    }
+
+    private fun isHarshOrEumseumLine(line: String): Boolean {
+        val t = line.trim()
+        if (t.isEmpty()) return false
+        return HARSH_PROFANITY_REGEXES.any { it.containsMatchIn(t) } ||
+            ROUGH_SLANG_REGEXES.any { it.containsMatchIn(t) } ||
+            EUMSEUM_ENDING_REGEX.containsMatchIn(t)
+    }
 
     private class QuotaExceededException(message: String) : IllegalStateException(message)
 
@@ -139,11 +173,24 @@ object GeminiReplyService {
         return turns.takeLast(6)
     }
 
-    private fun detectReplyIssue(bubbles: List<String>, recentOutgoingTurns: List<String>): String? {
+    private fun detectReplyIssue(
+        bubbles: List<String>,
+        recentOutgoingTurns: List<String>,
+        partnerRoom: Boolean
+    ): String? {
         val joined = bubbles.joinToString(" ").trim()
         if (joined.isBlank()) return "빈 응답"
-        if (HARSH_PROFANITY_REGEXES.any { it.containsMatchIn(joined) }) {
-            return "과한 욕설/폭언(지랄, 꺼져, 미친, 개맞을래 등)이 포함되었습니다. 거친 욕설을 빼고 자연스러운 일상 반말로 다시 작성하세요."
+        if (partnerRoom) {
+            if (HARSH_PROFANITY_REGEXES.any { it.containsMatchIn(joined) } ||
+                ROUGH_SLANG_REGEXES.any { it.containsMatchIn(joined) }
+            ) {
+                return "연인/다정 대화방이므로 거친 표현('쌉소리', '개소리', 욕설 등)을 빼고 다정하고 부드러운 말투로 다시 작성하세요."
+            }
+            if (bubbles.any { EUMSEUM_ENDING_REGEX.containsMatchIn(it.trim()) }) {
+                return "연인 대화방이므로 친구끼리 쓰는 '~임/~함' 음슴체 대신 다정한 구어체 반말(~해, ~야, ~네, ~다..)로 다시 작성하세요."
+            }
+        } else if (HARSH_PROFANITY_REGEXES.any { it.containsMatchIn(joined) }) {
+            return "과한 욕설/비속어가 포함되었습니다. 거친 표현을 빼고 자연스러운 일상 반말로 다시 작성하세요."
         }
         if (recentOutgoingTurns.isNotEmpty()) {
             val recent4 = recentOutgoingTurns.takeLast(4)
@@ -177,6 +224,7 @@ object GeminiReplyService {
     ): String {
         val keys = getAvailableKeys()
         val recentOutgoingTurns = extractRecentOutgoingTurns(contextMessages)
+        val partnerRoom = isPartnerRoom(room)
 
         val roomTypeGuide = if (room.roomType == "group") {
             "이 대화방은 여러 명이 참여하는 카카오톡 단톡방(\"${room.displayName}\")입니다. 발신자(\"$incomingSender\")에게 자연스럽게 호응하되 간결하게 답하세요."
@@ -184,7 +232,7 @@ object GeminiReplyService {
             "이 대화방은 \"${room.displayName}\"님과의 1:1 카카오톡 대화입니다."
         }
 
-        val toneBlock = buildToneInstructionBlock(toneProfile)
+        val toneBlock = buildToneInstructionBlock(toneProfile, partnerRoom)
         val splitRuleBlock = if (room.splitReplyEnabled) {
             """
             [연속 말풍선 나누기 규칙]
@@ -204,7 +252,11 @@ object GeminiReplyService {
 
         val moderationBlock = buildString {
             appendLine("[말투 밸런스 및 품질 가드레일]")
-            appendLine("- [욕설 절제] 지랄, 꺼져, 미친, 개맞을래, ㅅㅂ 같은 심한 욕설은 절대 쓰지 말고, 자연스러운 일상 반말로 답하세요.")
+            if (partnerRoom) {
+                appendLine("- [연인/다정 대화방 최우선 규칙] '쌉소리', '개소리', 욕설 등 거친 표현 및 친구끼리 쓰는 '~임/~함/ㄹㅇ임' 음슴체 금지. 다정하고 부드러운 반말(~해, ~야, ~네, ~다.., ㅎ;, ㅠㅠ)로 답하세요.")
+            }
+            appendLine("- [AI 말투 금지] '그렇구나!', '좋은 생각이야', '재밌어 보이네', '무슨 뜻이야', '흥미롭네', '어떻게 생각해', '언제든지 말해' 같은 AI 챗봇식 공감·설명조 절대 금지. 실제 사람처럼 짧고 툭 던지듯 답하세요.")
+            appendLine("- [욕설 절제] 쌉소리, 개소리, 지랄, 꺼져, 미친, ㅅㅂ 같은 비속어·욕설은 절대 쓰지 말고, 자연스러운 일상 말투로 답하세요.")
             appendLine("- [기호 절제] 'ㄱ-'은 10번 중 1번 이하로만 쓰고 직전 답장에 썼다면 연속 사용 금지. 'ㅋㅋ'만 도배하지 마세요.")
             appendLine("- [적당한 줄바꿈] 보통 1~2줄로 작성하고 한 단어를 글자마다 쪼개지 마세요.")
             if (recentOutgoingTurns.isNotEmpty()) {
@@ -258,7 +310,7 @@ object GeminiReplyService {
             userPrompt = userPrompt
         )
         var bubbles = parseReplyBubbles(raw, room.splitReplyEnabled)
-        val issue = detectReplyIssue(bubbles, recentOutgoingTurns)
+        val issue = detectReplyIssue(bubbles, recentOutgoingTurns, partnerRoom)
         if (issue != null) {
             val retryRaw = runWithFallback(
                 keys = keys,
@@ -308,13 +360,46 @@ object GeminiReplyService {
         )
     }
 
-    private fun buildToneInstructionBlock(toneProfile: ToneProfileConfig?): String {
+    private fun buildCompactStyleFingerprint(examples: List<String>): String {
+        if (examples.size < 3) return ""
+        val lengths = examples.map { it.length }.sorted()
+        val medianLen = lengths[lengths.size / 2]
+        val kkPct = (examples.count { it.contains('ㅋ') } * 100) / examples.size
+        val exclaimPct = (examples.count { it.contains('!') } * 100) / examples.size
+        val periodPct = (examples.count { it.endsWith(".") } * 100) / examples.size
+        val politeRegex = Regex("(?:요|습니다|입니다|세요|해요|군요|네요)[.!?~\\s]*$")
+        val politePct = (examples.count { politeRegex.containsMatchIn(it) } * 100) / examples.size
+        val registerLabel = when {
+            politePct < 15 -> "반말 위주 (존댓말 섞지 말 것)"
+            politePct >= 50 -> "존댓말 위주"
+            else -> "반말/존댓말 혼합"
+        }
+        return buildString {
+            appendLine("[실측 문체 지문 (${examples.size}개 샘플)]")
+            appendLine("- 화법: $registerLabel · 말풍선 중앙 길이 ${medianLen}자 · ㅋㅋ ${kkPct}% · 느낌표 ${exclaimPct}% · 마침표 끝맺음 ${periodPct}%")
+            if (exclaimPct <= 5) appendLine("- 금지: 느낌표(!) 남발 금지")
+            if (periodPct <= 5) appendLine("- 금지: 문장 끝 마침표(.) 금지")
+        }.trim()
+    }
+
+    private fun buildToneInstructionBlock(
+        toneProfile: ToneProfileConfig?,
+        partnerRoom: Boolean = false
+    ): String {
         if (toneProfile == null) return ""
         val parts = mutableListOf<String>()
         if (toneProfile.styleSummary.isNotBlank()) {
             parts.add("[학습된 내 실제 말투 스타일: \"${toneProfile.name}\"]\n${toneProfile.styleSummary.trim()}")
         }
-        val examples = toneProfile.sampleMessages.map { it.trim() }.filter { it.isNotEmpty() }.take(20)
+        val rawPool = toneProfile.sampleMessages.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val filteredPool = if (partnerRoom) rawPool.filterNot { isHarshOrEumseumLine(it) } else rawPool
+        val cleanPool = if (filteredPool.size >= 3) filteredPool else rawPool
+        val fingerprint = buildCompactStyleFingerprint(cleanPool)
+        if (fingerprint.isNotBlank()) {
+            parts.add(fingerprint)
+        }
+        val step = maxOf(1, cleanPool.size / 20)
+        val examples = cleanPool.filterIndexed { idx, _ -> idx % step == 0 }.take(20)
         if (examples.isNotEmpty()) {
             val numbered = examples.mapIndexed { idx, line -> "${idx + 1}. $line" }.joinToString("\n")
             parts.add(
@@ -586,7 +671,7 @@ object GeminiReplyService {
         pollIntervalMs: Long
     ): JSONObject {
         val encodedId = URLEncoder.encode(jobId, "UTF-8")
-        val deadlineMs = System.currentTimeMillis() + 45_000L
+        val deadlineMs = System.currentTimeMillis() + 75_000L
         var consecutiveErrors = 0
 
         Thread.sleep(pollIntervalMs)
@@ -594,8 +679,8 @@ object GeminiReplyService {
         while (System.currentTimeMillis() < deadlineMs) {
             val conn = (URL("$serverUrl/api/kakao/jobs/$encodedId").openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 8000
-                readTimeout = 8000
+                connectTimeout = 10000
+                readTimeout = 12000
                 setRequestProperty("Accept", "application/json")
                 setRequestProperty("Authorization", "Bearer $token")
                 setRequestProperty("Connection", "close")
@@ -605,15 +690,21 @@ object GeminiReplyService {
                 val code = conn.responseCode
                 val stream = if (code in 200..299) conn.inputStream else conn.errorStream
                 val raw = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
-                if (code !in 200..299) {
+                if (code == 502 || code == 503 || code == 504) {
+                    consecutiveErrors++
+                    if (consecutiveErrors >= 4) {
+                        throw IllegalStateException("브릿지 서버 오류 ($code): $raw")
+                    }
+                } else if (code !in 200..299) {
                     throw IllegalStateException("브릿지 서버 오류 ($code): $raw")
-                }
-                val json = JSONObject(raw)
-                consecutiveErrors = 0
-                val status = json.optString("status", "")
-                val action = json.optString("action", "")
-                if (status != "processing" && action != "processing") {
-                    return json
+                } else {
+                    val json = JSONObject(raw)
+                    consecutiveErrors = 0
+                    val status = json.optString("status", "")
+                    val action = json.optString("action", "")
+                    if (status != "processing" && action != "processing") {
+                        return json
+                    }
                 }
             } catch (e: IOException) {
                 consecutiveErrors++

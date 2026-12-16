@@ -131,7 +131,14 @@ export interface BridgeSettings {
   myStatusNote: string;
   sensitiveKeywords: string;
   ignoreMediaOnlyNotifications: boolean;
+  burstDebounceMs: number;
   appUrl: string;
+}
+
+export interface AuthStatusPayload {
+  authenticated: boolean;
+  setupRequired: boolean;
+  usesEnvPasscode: boolean;
 }
 
 export type MemoryCategory =
@@ -178,6 +185,8 @@ export interface ReplyInsights {
   selectedStyleScore?: number;
   pipelineMode?: 'two_stage_rerank' | 'single_pass';
   retrievalMethod: 'semantic' | 'lexical';
+  webSearchQuery?: string | null;
+  groupSkipReason?: string | null;
 }
 
 export interface IncomingSimulationResult {
@@ -188,6 +197,7 @@ export interface IncomingSimulationResult {
     | 'cooldown'
     | 'not_collected'
     | 'keyword_skipped'
+    | 'group_skipped'
     | 'ignored_media';
   room: Room | null;
   incomingMessage: ChatMessage | null;

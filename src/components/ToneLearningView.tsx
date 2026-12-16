@@ -19,6 +19,7 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
+import { apiFetch } from '../lib/api.ts';
 import {
   DEFAULT_TONE_SETTINGS,
   type EmoticonCap,
@@ -472,7 +473,7 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
     setError(null);
     setNotice(null);
     try {
-      const res = await fetch('api/tones/analyze', {
+      const res = await apiFetch('api/tones/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -505,7 +506,7 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
     setError(null);
     setNotice(null);
     try {
-      const res = await fetch('api/tones/refine', {
+      const res = await apiFetch('api/tones/refine', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -592,7 +593,7 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
         incoming: t.incoming,
         reply: t.replyText,
       }));
-      const res = await fetch('api/tones/preview', {
+      const res = await apiFetch('api/tones/preview', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -738,7 +739,7 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
       const styleHint = stats
         ? `총 ${stats.totalMyMessages}건 분석: 평균 ${stats.avgLength}자, 연속 말풍선 ${stats.multiBubblePct}%, ㅋㅋ 비율 ${stats.kkPct}%, ㄱ- 비율 ${stats.gDashPct}%`
         : '';
-      const res = await fetch('api/memories/extract-kakao', {
+      const res = await apiFetch('api/memories/extract-kakao', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1588,9 +1589,24 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
                   프롬프트 규칙보다 훨씬 정확하게 말투를 재현합니다. 답장 시 현재 상황과 비슷한 대화 쌍을 자동으로 골라 참고합니다.
                 </p>
               </div>
-              <span className="font-mono text-xs tabular-nums text-slate-600 shrink-0">
-                {conversationPairs.length} / 1000쌍
-              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                {conversationPairs.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConversationPairs([]);
+                      setNotice('대화 쌍을 비웠습니다. 새로 추출하거나 변경 사항 저장을 눌러 주세요.');
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-red-50 hover:text-red-700 hover:border-red-200"
+                  >
+                    <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                    <span>대화쌍 비우기</span>
+                  </button>
+                )}
+                <span className="font-mono text-xs tabular-nums text-slate-600">
+                  {conversationPairs.length} / 1000쌍
+                </span>
+              </div>
             </div>
 
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
@@ -1656,13 +1672,28 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
           </div>
 
           <div>
-            <div className="mb-1.5 flex items-center justify-between">
+            <div className="mb-1.5 flex items-center justify-between gap-2">
               <label htmlFor="tone-samples" className="text-xs font-semibold text-slate-700">
                 내가 실제로 보낸 카톡 문장 샘플 (한 줄에 하나씩)
               </label>
-              <span className="font-mono text-xs tabular-nums text-slate-500">
-                {sampleList.length} / 150문장
-              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                {sampleList.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSamplesText('');
+                      setExtractedStats(null);
+                      setNotice('문장 샘플을 비웠습니다.');
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-red-50 hover:text-red-700 hover:border-red-200"
+                  >
+                    <span>샘플 비우기</span>
+                  </button>
+                )}
+                <span className="font-mono text-xs tabular-nums text-slate-500">
+                  {sampleList.length} / 150문장
+                </span>
+              </div>
             </div>
             <textarea
               id="tone-samples"
@@ -1975,6 +2006,9 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
                           : '0건'}
                         {turn.insights.usedAntiExamplesCount
                           ? ` · 반례 ${turn.insights.usedAntiExamplesCount}건`
+                          : ''}
+                        {turn.insights.webSearchQuery
+                          ? ` · 검색 "${turn.insights.webSearchQuery}"`
                           : ''}
                       </div>
                     )}

@@ -428,13 +428,6 @@ class KakaoNotificationListener : NotificationListenerService() {
             return
         }
 
-        // 수집 모드(Collect Mode) 검사: 단독 실행 시 OFF이면 미등록 방을 수집하지 않음
-        if (matchedExisting == null && !store.isCollectModeEnabled()) {
-            store.appendNotifDebug("수집 모드 OFF · 미등록 방 제외됨: '$detectedRoomKey'")
-            notifyUiUpdated()
-            return
-        }
-
         val room = matchedExisting ?: store.resolveOrCreateRoom(
             detectedRoomKey = detectedRoomKey,
             alternateRoomKeys = alternateRoomKeys,
@@ -481,6 +474,30 @@ class KakaoNotificationListener : NotificationListenerService() {
         }
     }
 
+    private fun formatMergedIncomingMessages(
+        drained: List<PendingMsg>,
+        isGroupChat: Boolean
+    ): String {
+        if (drained.size == 1) {
+            return drained.first().text
+        }
+        if (!isGroupChat) {
+            return drained.joinToString("\n") { it.text }
+        }
+        val sb = StringBuilder()
+        var prevSender: String? = null
+        for ((idx, msg) in drained.withIndex()) {
+            if (idx > 0) sb.append('\n')
+            if (prevSender != msg.senderName) {
+                sb.append("[${msg.senderName}] ").append(msg.text)
+                prevSender = msg.senderName
+            } else {
+                sb.append(msg.text)
+            }
+        }
+        return sb.toString()
+    }
+
     private fun launchBridgeBatchJob(
         batchKey: String,
         bridgeRoomKey: String,
@@ -490,7 +507,10 @@ class KakaoNotificationListener : NotificationListenerService() {
             var markedInFlight = false
             try {
                 if (store.isDebounceEnabled()) {
-                    delay(1500L)
+                    val debounceMs = store.getDebounceDelayMs()
+                    if (debounceMs > 0L) {
+                        delay(debounceMs)
+                    }
                 }
 
                 inFlightBridgeKeys.add(batchKey)
@@ -505,13 +525,7 @@ class KakaoNotificationListener : NotificationListenerService() {
                 if (drained.isEmpty()) return@launch
 
                 val latestMsg = drained.last()
-                val combinedText = if (drained.size == 1) {
-                    drained.first().text
-                } else {
-                    drained.joinToString("\n") { msg ->
-                        if (latestMsg.isGroupChat) "[${msg.senderName}] ${msg.text}" else msg.text
-                    }
-                }
+                val combinedText = formatMergedIncomingMessages(drained, latestMsg.isGroupChat)
 
                 val requestStartElapsedMs = SystemClock.elapsedRealtime()
                 val outcome = GeminiReplyService.callTalkRelayBridge(
@@ -588,17 +602,22 @@ class KakaoNotificationListener : NotificationListenerService() {
                     } else {
                         store.appendNotifDebug("❌ 모바일 카톡 전송 실패 ($labelName): $errMsg")
                     }
+                } else if (outcome.action == "group_skipped") {
+                    val labelName = matchedExisting?.displayName ?: outcome.roomKey ?: bridgeRoomKey
+                    store.appendNotifDebug("⏭ 단톡방 맥락상 답장 생략 ($labelName)")
                 }
                 notifyUiUpdated()
             } catch (_: CancellationException) {
                 // Debounced by a newer consecutive message in the same room before HTTP request started
             } catch (e: Exception) {
                 Log.e(TAG, "Bridge error", e)
+                val msg = e.message?.takeIf { it.isNotBlank() }
                 val errSummary = listOfNotNull(
                     e.javaClass.simpleName.takeIf { it.isNotBlank() },
-                    e.message?.takeIf { it.isNotBlank() }
+                    msg
                 ).joinToString(": ").ifBlank { "알 수 없는 오류" }
-                store.appendNotifDebug("❌ 브릿지 오류: $errSummary (아웃박스로 재시도 대기)")
+                val suffix = if (msg?.contains("브릿지 서버 오류 (") == true) "" else " (아웃박스로 재시도 대기)"
+                store.appendNotifDebug("❌ 브릿지 오류: $errSummary$suffix")
                 notifyUiUpdated()
             } finally {
                 if (markedInFlight) {
@@ -622,12 +641,12 @@ class KakaoNotificationListener : NotificationListenerService() {
             var markedInFlight = false
             try {
                 val freshRoom = store.getRoomById(initialRoom.id) ?: initialRoom
+                val debounceMs = if (store.isDebounceEnabled()) store.getDebounceDelayMs() else 0L
                 val waitMs = if (freshRoom.replyMode == "auto") {
-                    computeReplyDelayMs(freshRoom.replyDelayMinSeconds, freshRoom.replyDelayMaxSeconds)
-                } else if (store.isDebounceEnabled()) {
-                    1200L
+                    val configured = computeReplyDelayMs(freshRoom.replyDelayMinSeconds, freshRoom.replyDelayMaxSeconds)
+                    maxOf(debounceMs, configured)
                 } else {
-                    0L
+                    debounceMs
                 }
 
                 if (waitMs > 0) {
@@ -648,13 +667,10 @@ class KakaoNotificationListener : NotificationListenerService() {
                 val latestMsg = drained.last()
                 val latestChannelKey = latestMsg.notifChannelKey
                 val primarySender = latestMsg.senderName
-                val combinedIncoming = if (drained.size == 1) {
-                    drained.first().text
-                } else {
-                    drained.joinToString("\n") { msg ->
-                        if (freshRoom.roomType == "group") "[${msg.senderName}] ${msg.text}" else msg.text
-                    }
-                }
+                val combinedIncoming = formatMergedIncomingMessages(
+                    drained = drained,
+                    isGroupChat = freshRoom.roomType == "group"
+                )
 
                 // 단톡방 호출 키워드 필터
                 if (freshRoom.triggerKeywords.isNotEmpty()) {

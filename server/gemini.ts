@@ -55,6 +55,9 @@ const STRONG_PROFANITY_PATTERNS = [
   /미친놈/,
   /꺼져/,
   /개맞을/,
+  /쌉소리/,
+  /개소리/,
+  /닥쳐/,
   /씨발/,
   /시발/,
   /ㅅㅂ/,
@@ -76,6 +79,9 @@ const HARSH_PROFANITY_FOR_MILD = [
   /미친놈/,
   /꺼져/,
   /개맞을/,
+  /쌉소리/,
+  /개소리/,
+  /닥쳐/,
   /씨발/,
   /시발/,
   /ㅅㅂ/,
@@ -87,6 +93,32 @@ const HARSH_PROFANITY_FOR_MILD = [
   /새기/,
 ];
 
+const ROUGH_SLANG_PATTERNS = [
+  /쌉소리/,
+  /개소리/,
+  /닥쳐/,
+  /꺼져/,
+  /지랄/,
+  /자빠졌/,
+  /자빠졋/,
+  /미친/,
+  /개웃/,
+  /개빡/,
+  /개처/,
+  /개같/,
+  /병맛/,
+  /ㅈㄹ/,
+  /존나/,
+  /ㅈㄴ/,
+  /ㅅㅂ/,
+  /ㅂㅅ/,
+  /새끼/,
+  /새기/,
+];
+
+const EUMSEUM_ENDING_REGEX =
+  /(?:[임함음됨봄감줌]|ㄹㅇ임|배신임|소리임|거임|건임)[ㅋㅎㅠㅜ?!.~;\s]*$/;
+
 const AI_SLOP_PATTERNS = [
   /그렇구나[!.]?$/,
   /재밌어\s*보이네/,
@@ -96,6 +128,22 @@ const AI_SLOP_PATTERNS = [
   /응원할게/,
   /화이팅[!]+/,
   /무슨\s*일\s*있어\?$/,
+  /무슨\s*뜻이야/,
+  /흥미롭네/,
+  /궁금하네/,
+  /어떻게\s*생각해/,
+  /기분이\s*어때/,
+  /힘들었겠/,
+  /속상하겠/,
+  /좋은\s*하루/,
+  /그렇다면/,
+  /대단한데/,
+  /하는\s*편이야/,
+  /일\s*것\s*같아/,
+  /라고\s*할\s*수\s*있/,
+  /알려\s*줘[!?.]*$/,
+  /말해\s*봐[!?.]*$/,
+  /이야기해\s*줘/,
 ];
 
 const POLITE_ENDING_REGEX =
@@ -104,10 +152,12 @@ const POLITE_ENDING_REGEX =
 const FOLLOWUP_ANAPHORA_REGEX =
   /^(?:그거|저거|이거|그게|저게|이게|그건|그때|거기|걔|쟤|왜|어때|어떰|진짜|레알|ㄹㅇ|ㅇㅇ|ㄴㄴ|헐|음|그래서|글고|그리고|아니|근데)\b|[?？]{1,3}$/;
 
-let cachedAiClient: { apiKey: string; client: GoogleGenAI } | null = null;
+let cachedAiClients = new Map<string, GoogleGenAI>();
 
-function getAiClient(): GoogleGenAI {
-  const apiKey = (process.env.GEMINI_API_KEY ?? '').trim();
+function getAiClient(useBackup = false): GoogleGenAI {
+  const primaryKey = (process.env.GEMINI_API_KEY ?? '').trim();
+  const backupKey = (process.env.GEMINI_API_KEY_BACKUP ?? '').trim();
+  const apiKey = useBackup && backupKey ? backupKey : primaryKey;
   if (!apiKey) {
     const err = new Error(
       'GEMINI_API_KEY가 설정되지 않았습니다. Settings > Secrets 패널에서 API 키를 확인해 주세요.'
@@ -116,21 +166,30 @@ function getAiClient(): GoogleGenAI {
     throw err;
   }
 
-  if (cachedAiClient && cachedAiClient.apiKey === apiKey) {
-    return cachedAiClient.client;
-  }
+  const existing = cachedAiClients.get(apiKey);
+  if (existing) return existing;
 
   const client = new GoogleGenAI({
     apiKey,
     httpOptions: {
-      timeout: 22000,
+      timeout: 26000,
+      retryOptions: {
+        attempts: 1,
+      },
       headers: {
         'User-Agent': 'aistudio-build',
       },
     },
   });
-  cachedAiClient = { apiKey, client };
+  cachedAiClients.set(apiKey, client);
   return client;
+}
+
+function getBackupAiClientIfConfigured(): GoogleGenAI | null {
+  const primaryKey = (process.env.GEMINI_API_KEY ?? '').trim();
+  const backupKey = (process.env.GEMINI_API_KEY_BACKUP ?? '').trim();
+  if (!backupKey || backupKey === primaryKey) return null;
+  return getAiClient(true);
 }
 
 function isTransientHighDemandError(err: unknown): boolean {
@@ -191,8 +250,8 @@ function recordModelTransientFailure(model: string, err: unknown): void {
     (err as { statusCode?: number } | null)?.statusCode;
   const msg = err instanceof Error ? err.message : String(err ?? '');
   if (status === 429 || msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
-    // Rate/quota exhausted: avoid waiting 7-9s on every incoming message
-    modelCooldownUntil.set(model, Date.now() + 5 * 60 * 1000);
+    // Daily/RPM quota exhausted: cool down 30 minutes so subsequent chats skip straight to fast model
+    modelCooldownUntil.set(model, Date.now() + 30 * 60 * 1000);
   } else {
     modelCooldownUntil.set(model, Date.now() + 45 * 1000);
   }
@@ -210,8 +269,8 @@ async function runInteractionWithFallback(
     thinkingLevel?: 'low' | 'medium';
   }
 ): Promise<{ text: string; modelUsed: string }> {
-  const primaryTimeoutMs = params.primaryTimeoutMs ?? 7500;
-  const fallbackTimeoutMs = params.fallbackTimeoutMs ?? 6500;
+  const primaryTimeoutMs = params.primaryTimeoutMs ?? 14000;
+  const fallbackTimeoutMs = params.fallbackTimeoutMs ?? 17000;
 
   const responseFormat = params.schema
     ? {
@@ -221,75 +280,107 @@ async function runInteractionWithFallback(
       }
     : undefined;
 
-  let triedFastAlready = false;
-
-  if (params.preferFastModel || isModelInCooldown(MODEL_NAME)) {
-    triedFastAlready = true;
-    try {
-      const fastInteraction = await withTimeout(
-        ai.interactions.create({
-          model: FALLBACK_MODEL_NAME,
+  const callSingleModel = async (
+    client: GoogleGenAI,
+    model: string,
+    timeoutMs: number,
+    useThinking: boolean,
+    label: string
+  ): Promise<{ text: string; modelUsed: string }> => {
+    const interaction = await withTimeout(
+      client.interactions.create(
+        {
+          model,
           input: params.input,
           system_instruction: params.systemInstruction,
+          ...(useThinking
+            ? {
+                generation_config: {
+                  thinking_level: params.thinkingLevel ?? 'low',
+                },
+              }
+            : {}),
           ...(responseFormat ? { response_format: responseFormat } : {}),
           store: false,
-        }),
-        Math.min(6000, fallbackTimeoutMs),
-        'Fast model interaction'
-      );
-      return {
-        text: (fastInteraction.output_text ?? '').trim(),
-        modelUsed: FALLBACK_MODEL_NAME,
-      };
-    } catch (err) {
-      if (!isTransientHighDemandError(err) || isModelInCooldown(MODEL_NAME)) {
-        throw err;
+        },
+        {
+          retries: { strategy: 'none' },
+          timeout_ms: timeoutMs,
+        }
+      ),
+      timeoutMs + 500,
+      label
+    );
+    return {
+      text: (interaction.output_text ?? '').trim(),
+      modelUsed: model,
+    };
+  };
+
+  const callFastWithQuickRetry = async (): Promise<{ text: string; modelUsed: string }> => {
+    const delays = [350, 800];
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const useBackup = attempt === 2;
+        const client = (useBackup ? getBackupAiClientIfConfigured() : null) ?? ai;
+        return await callSingleModel(
+          client,
+          FALLBACK_MODEL_NAME,
+          fallbackTimeoutMs,
+          false,
+          attempt === 0 ? 'Fast model interaction' : `Fast model retry #${attempt}`
+        );
+      } catch (err) {
+        lastErr = err;
+        if (!isTransientHighDemandError(err) || attempt === 2) {
+          throw err;
+        }
+        await new Promise((r) => setTimeout(r, delays[attempt] ?? 600));
+      }
+    }
+    throw lastErr;
+  };
+
+  if (params.preferFastModel || isModelInCooldown(MODEL_NAME)) {
+    try {
+      return await callFastWithQuickRetry();
+    } catch (fastErr) {
+      if (!isTransientHighDemandError(fastErr) || isModelInCooldown(MODEL_NAME)) {
+        throw fastErr;
+      }
+      try {
+        return await callSingleModel(
+          ai,
+          MODEL_NAME,
+          primaryTimeoutMs,
+          true,
+          'Primary model interaction'
+        );
+      } catch (primaryErr) {
+        if (isTransientHighDemandError(primaryErr)) {
+          recordModelTransientFailure(MODEL_NAME, primaryErr);
+          throw fastErr;
+        }
+        throw primaryErr;
       }
     }
   }
 
   try {
-    const interaction = await withTimeout(
-      ai.interactions.create({
-        model: MODEL_NAME,
-        input: params.input,
-        system_instruction: params.systemInstruction,
-        generation_config: {
-          thinking_level: params.thinkingLevel ?? 'low',
-        },
-        ...(responseFormat ? { response_format: responseFormat } : {}),
-        store: false,
-      }),
+    return await callSingleModel(
+      ai,
+      MODEL_NAME,
       primaryTimeoutMs,
+      true,
       'Primary model interaction'
     );
-    return {
-      text: (interaction.output_text ?? '').trim(),
-      modelUsed: MODEL_NAME,
-    };
   } catch (err) {
     if (!isTransientHighDemandError(err)) {
       throw err;
     }
     recordModelTransientFailure(MODEL_NAME, err);
-    if (triedFastAlready) {
-      throw err;
-    }
-    const fallbackInteraction = await withTimeout(
-      ai.interactions.create({
-        model: FALLBACK_MODEL_NAME,
-        input: params.input,
-        system_instruction: params.systemInstruction,
-        ...(responseFormat ? { response_format: responseFormat } : {}),
-        store: false,
-      }),
-      fallbackTimeoutMs,
-      'Fallback model interaction'
-    );
-    return {
-      text: (fallbackInteraction.output_text ?? '').trim(),
-      modelUsed: FALLBACK_MODEL_NAME,
-    };
+    return await callFastWithQuickRetry();
   }
 }
 
@@ -450,6 +541,13 @@ function jaccardSimilarity(a: string, b: string): number {
   return union === 0 ? 0 : intersection / union;
 }
 
+const SIGNATURE_STOPWORDS = new Set([
+  '나', '너', '우리', '내가', '니가', '이거', '그거', '저거', '이게', '그게',
+  '오늘', '내일', '어제', '지금', '나중', '진짜', '그냥', '근데', '아니', '응',
+  '어', '음', '뭐', '왜', '어디', '언제', '누구', '어떻게', '해서', '하고', '하는',
+  '있는', '없는', '같은', '너무', '완전', '조금', '많이', '잘', '못', '안', '좀',
+]);
+
 export interface StyleDna {
   sampleCount: number;
   isPredominantlyBanmal: boolean;
@@ -458,12 +556,17 @@ export interface StyleDna {
   p75Chars: number;
   multiBubbleRatePct: number;
   kkRatePct: number;
+  preferredKk: string | null;
   exclaimRatePct: number;
   questionRatePct: number;
   periodEndRatePct: number;
+  tildeRatePct: number;
+  ellipsisRatePct: number;
+  trailingConsonantRatePct: number;
   noSpaceRatePct: number;
   topEndings: string[];
   topShortReactions: string[];
+  topSignatureTokens: string[];
 }
 
 export function computeStyleDna(
@@ -504,6 +607,23 @@ export function computeStyleDna(
   const kkRatePct = Math.round(
     (utterances.filter((u) => /ㅋ/.test(u)).length / utterances.length) * 100
   );
+
+  // Modal ㅋ cluster length (e.g. 'ㅋㅋ' vs 'ㅋㅋㅋ')
+  const kkLenCounts = new Map<number, number>();
+  for (const u of rawUtterances) {
+    const matches = u.match(/ㅋ+/g);
+    if (!matches) continue;
+    for (const m of matches) {
+      const bucket = Math.min(4, m.length);
+      kkLenCounts.set(bucket, (kkLenCounts.get(bucket) ?? 0) + 1);
+    }
+  }
+  let preferredKk: string | null = null;
+  if (kkRatePct >= 8 && kkLenCounts.size > 0) {
+    const topBucket = Array.from(kkLenCounts.entries()).sort((a, b) => b[1] - a[1])[0]?.[0] ?? 2;
+    preferredKk = 'ㅋ'.repeat(topBucket);
+  }
+
   const exclaimRatePct = Math.round(
     (utterances.filter((u) => u.includes('!')).length / utterances.length) * 100
   );
@@ -513,6 +633,15 @@ export function computeStyleDna(
   const periodEndRatePct = Math.round(
     (utterances.filter((u) => /\.$/.test(u)).length / utterances.length) * 100
   );
+  const tildeRatePct = Math.round(
+    (utterances.filter((u) => /~/.test(u)).length / utterances.length) * 100
+  );
+  const ellipsisRatePct = Math.round(
+    (utterances.filter((u) => /\.{2,}|…/.test(u)).length / utterances.length) * 100
+  );
+  const trailingConsonantRatePct = Math.round(
+    (utterances.filter((u) => /[ㅋㅎㅠㅜㅇㄴㄱ;]+$/.test(u)).length / utterances.length) * 100
+  );
   const longEnough = utterances.filter((u) => u.length >= 6);
   const noSpaceRatePct =
     longEnough.length > 0
@@ -520,7 +649,7 @@ export function computeStyleDna(
       : 0;
 
   const endingPatterns: Array<{ label: string; regex: RegExp }> = [
-    { label: '~임/~함/~음', regex: /[임함음됨봄감줌봄](?:[ㅋㅎ?!.]*)$/ },
+    { label: '~임/~함/~음', regex: /[임함음됨봄감줌](?:[ㅋㅎ?!.]*)$/ },
     { label: '~냐/~니', regex: /[냐니](?:[ㅋㅎ?!.]*)$/ },
     { label: '~듯', regex: /듯(?:[ㅋㅎ?!.]*)$/ },
     { label: '~거든', regex: /거든(?:[ㅋㅎ?!.]*)$/ },
@@ -543,14 +672,32 @@ export function computeStyleDna(
     .map((e) => e.label);
 
   const shortMap = new Map<string, number>();
+  const tokenMap = new Map<string, number>();
   for (const r of rawUtterances) {
     if (r.length <= 6) {
       shortMap.set(r, (shortMap.get(r) ?? 0) + 1);
+    }
+    const words = r
+      .replace(/[.,!?~"']/g, ' ')
+      .split(/\s+/)
+      .map((w) => w.trim())
+      .filter((w) => w.length >= 2 && w.length <= 8 && !SIGNATURE_STOPWORDS.has(w));
+    for (const w of words) {
+      if (!/^[ㅋㅎㅠㅜ]+$/.test(w)) {
+        tokenMap.set(w, (tokenMap.get(w) ?? 0) + 1);
+      }
     }
   }
   const topShortReactions = Array.from(shortMap.entries())
     .sort((a, b) => b[1] - a[1])
     .slice(0, 8)
+    .map(([tok]) => tok);
+
+  const minTokenFreq = rawUtterances.length >= 40 ? 3 : 2;
+  const topSignatureTokens = Array.from(tokenMap.entries())
+    .filter(([, count]) => count >= minTokenFreq)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 12)
     .map(([tok]) => tok);
 
   return {
@@ -561,12 +708,17 @@ export function computeStyleDna(
     p75Chars,
     multiBubbleRatePct,
     kkRatePct,
+    preferredKk,
     exclaimRatePct,
     questionRatePct,
     periodEndRatePct,
+    tildeRatePct,
+    ellipsisRatePct,
+    trailingConsonantRatePct,
     noSpaceRatePct,
     topEndings: endingCounts,
     topShortReactions,
+    topSignatureTokens,
   };
 }
 
@@ -582,7 +734,7 @@ function formatStyleDnaBlock(dna: StyleDna | null): string {
     `[실측된 내 카톡 문체 지문 (${dna.sampleCount}개 발화 통계)]`,
     `- 기본 화법: ${register}`,
     `- 실제 말풍선 길이: 중앙값 ${dna.medianChars}자 / 상위 75% ${dna.p75Chars}자 (이 길이를 훨씬 넘기는 장문 설명 금지)`,
-    `- 빈도 통계: 연속 말풍선 분할 ${dna.multiBubbleRatePct}%, ㅋㅋ 포함 ${dna.kkRatePct}%, 느낌표(!) ${dna.exclaimRatePct}%, 물음표(?) ${dna.questionRatePct}%, 마침표(.) 끝맺음 ${dna.periodEndRatePct}%`,
+    `- 빈도 통계: 연속 말풍선 분할 ${dna.multiBubbleRatePct}%, ㅋㅋ 포함 ${dna.kkRatePct}%${dna.preferredKk ? `(주로 "${dna.preferredKk}" 길이)` : ''}, 느낌표(!) ${dna.exclaimRatePct}%, 물음표(?) ${dna.questionRatePct}%, 물결(~) ${dna.tildeRatePct}%, 마침표(.) 끝맺음 ${dna.periodEndRatePct}%, 초성/자음 끝맺음 ${dna.trailingConsonantRatePct}%`,
   ];
   if (dna.noSpaceRatePct >= 25) {
     lines.push(`- 띄어쓰기 습관: 짧은 구어체에서 띄어쓰기 생략 빈도 높음 (${dna.noSpaceRatePct}%)`);
@@ -593,13 +745,87 @@ function formatStyleDnaBlock(dna: StyleDna | null): string {
   if (dna.topShortReactions.length > 0) {
     lines.push(`- 실제 자주 쓰는 짧은 반응어: ${dna.topShortReactions.map((t) => `"${t}"`).join(', ')}`);
   }
+  if (dna.topSignatureTokens.length > 0) {
+    lines.push(`- 자주 쓰는 고유 어휘/말버릇: ${dna.topSignatureTokens.map((t) => `"${t}"`).join(', ')}`);
+  }
   if (dna.exclaimRatePct <= 5) {
     lines.push('- 금지 기호: 느낌표(!)는 평소 거의 안 쓰므로 감탄사 뒤에 !를 붙이지 말 것');
   }
   if (dna.periodEndRatePct <= 5) {
     lines.push('- 금지 기호: 문장 끝에 마침표(.)를 찍어 딱딱하게 끝내지 말 것');
   }
+  if (dna.tildeRatePct <= 3) {
+    lines.push('- 금지 기호: 물결(~)을 거의 안 쓰므로 억지 ~ 애교체 금지');
+  }
+  if (dna.ellipsisRatePct <= 3) {
+    lines.push('- 금지 기호: 말줄임표(.. / ...)를 거의 안 쓰므로 문장 끝에 ... 남발 금지');
+  }
   return lines.join('\n');
+}
+
+const QUESTION_CADENCE_REGEX = /[?？]$|(?:뭐|어디|언제|누구|왜|어떻|어때|어떰|몇|줄래|할래|갈래|가능|되냐|되니|돼요|나요|까요)/;
+
+function selectRepresentativeSamples(params: {
+  sampleMessages: string[];
+  incomingText: string;
+  recentNorms: Set<string>;
+  dna: StyleDna | null;
+  limit?: number;
+}): string[] {
+  const limit = params.limit ?? 22;
+  const cleanPool = Array.from(
+    new Set(params.sampleMessages.map((s) => s.trim()).filter((s) => s && !params.recentNorms.has(normalizeForSimilarity(s))))
+  );
+  if (cleanPool.length <= limit) return cleanPool;
+
+  const picked: string[] = [];
+  const pickedSet = new Set<string>();
+  const addItem = (item: string) => {
+    if (!pickedSet.has(item) && picked.length < limit) {
+      pickedSet.add(item);
+      picked.push(item);
+    }
+  };
+
+  // 1. Short reactions anchored from Style DNA
+  if (params.dna) {
+    for (const sr of params.dna.topShortReactions.slice(0, 4)) {
+      const match = cleanPool.find((s) => s === sr || s.includes(sr));
+      if (match) addItem(match);
+    }
+  }
+
+  // 2. Lexically similar samples to the incoming topic/words
+  const lexSorted = [...cleanPool]
+    .map((s) => ({ s, sim: jaccardSimilarity(s, params.incomingText) }))
+    .filter((x) => x.sim > 0.08)
+    .sort((a, b) => b.sim - a.sim)
+    .slice(0, 6);
+  for (const x of lexSorted) {
+    addItem(x.s);
+  }
+
+  // 3. Signature-token-rich utterances distributed evenly across the whole corpus
+  const sigTokens = params.dna?.topSignatureTokens ?? [];
+  if (sigTokens.length > 0) {
+    const sigSamples = cleanPool.filter((s) => sigTokens.some((tok) => s.includes(tok)));
+    const sigStep = Math.max(1, Math.floor(sigSamples.length / 6));
+    for (let i = 0; i < sigSamples.length && picked.length < limit - 6; i += sigStep) {
+      addItem(sigSamples[i]);
+    }
+  }
+
+  // 4. Evenly spaced baseline utterances across the full corpus
+  const step = Math.max(1, Math.floor(cleanPool.length / Math.max(1, limit - picked.length)));
+  for (let i = 0; i < cleanPool.length && picked.length < limit; i += step) {
+    addItem(cleanPool[i]);
+  }
+  for (const s of cleanPool) {
+    if (picked.length >= limit) break;
+    addItem(s);
+  }
+
+  return picked;
 }
 
 async function selectRelevantPairsSemantic(params: {
@@ -614,7 +840,7 @@ async function selectRelevantPairsSemantic(params: {
   antiExamples: ToneConversationPair[];
   method: 'semantic' | 'lexical';
 }> {
-  const maxPairs = params.maxPairs ?? 12;
+  const maxPairs = params.maxPairs ?? 14;
   if (params.pairs.length === 0) {
     return { selected: [], antiExamples: [], method: 'lexical' };
   }
@@ -634,6 +860,8 @@ async function selectRelevantPairsSemantic(params: {
   );
   const queryVec = embeddings.get(queryContext);
   const usedSemantic = Boolean(queryVec && embeddings.size > 1);
+  const incomingIsQuestion = QUESTION_CADENCE_REGEX.test(params.incomingText.trim());
+  const incomingIsShort = params.incomingText.trim().length <= 12;
 
   const scored = params.pairs.map((pair, idx) => {
     const replyNorm = normalizeForSimilarity(pair.reply);
@@ -644,25 +872,43 @@ async function selectRelevantPairsSemantic(params: {
     const cosSim = queryVec && pairVec ? cosineSimilarity(queryVec, pairVec) : 0;
     const isCorrectionLearned = pair.note === '교정 학습' || pair.note === '승인 수정 학습';
 
+    const pairIsQuestion = QUESTION_CADENCE_REGEX.test(pair.incoming.trim());
+    const pairIsShort = pair.incoming.trim().length <= 12;
+    const cadenceBonus =
+      (incomingIsQuestion === pairIsQuestion ? 0.05 : 0) +
+      (incomingIsShort && pairIsShort ? 0.04 : 0);
+
     const combinedScore = repeatsRecent
       ? -1
       : (usedSemantic ? cosSim * 0.78 + lexSim * 0.22 : lexSim) +
-        (isCorrectionLearned ? 0.14 : 0);
+        cadenceBonus +
+        (isCorrectionLearned ? 0.16 : 0);
 
-    return { pair, idx, score: combinedScore };
+    return { pair, idx, score: combinedScore, isCorrectionLearned };
   });
 
   scored.sort((a, b) => b.score - a.score);
-  const topCount = Math.min(8, maxPairs);
-  const topRelevant = scored.slice(0, topCount).map((s) => s.pair);
-  const pickedIds = new Set(topRelevant.map((p) => p.id));
+
+  // Guarantee top user-corrected pairs are represented alongside semantic top matches
+  const correctedTop = scored
+    .filter((s) => s.isCorrectionLearned && s.score >= 0)
+    .slice(0, 3)
+    .map((s) => s.pair);
+  const selectedList: ToneConversationPair[] = [...correctedTop];
+  const pickedIds = new Set(selectedList.map((p) => p.id));
+
+  for (const s of scored) {
+    if (selectedList.length >= Math.min(10, maxPairs)) break;
+    if (s.score < 0 || pickedIds.has(s.pair.id)) continue;
+    pickedIds.add(s.pair.id);
+    selectedList.push(s.pair);
+  }
 
   // Add diverse baseline examples for broad style anchoring
   const remaining = scored.filter((s) => !pickedIds.has(s.pair.id) && s.score >= 0);
-  const step = Math.max(1, Math.floor(remaining.length / Math.max(1, maxPairs - topRelevant.length)));
-  const diverse: ToneConversationPair[] = [];
-  for (let i = 0; i < remaining.length && topRelevant.length + diverse.length < maxPairs; i += step) {
-    diverse.push(remaining[i].pair);
+  const step = Math.max(1, Math.floor(remaining.length / Math.max(1, maxPairs - selectedList.length)));
+  for (let i = 0; i < remaining.length && selectedList.length < maxPairs; i += step) {
+    selectedList.push(remaining[i].pair);
   }
 
   // Extract DPO negative preference pairs (rejected AI output -> user-chosen output)
@@ -672,11 +918,11 @@ async function selectRelevantPairsSemantic(params: {
         Boolean(s.pair.rejectedReply?.trim()) &&
         s.pair.rejectedReply!.trim() !== s.pair.reply.trim()
     )
-    .slice(0, 4)
+    .slice(0, 5)
     .map((s) => s.pair);
 
   return {
-    selected: [...topRelevant, ...diverse],
+    selected: selectedList,
     antiExamples,
     method: usedSemantic ? 'semantic' : 'lexical',
   };
@@ -894,17 +1140,22 @@ function extractRepeatedBanTokens(recentTurns: string[]): string[] {
 function buildToneModerationRules(
   settings: ToneSettings,
   recentOutgoingTurns: string[],
-  dna: StyleDna | null
+  dna: StyleDna | null,
+  isPartnerRoom = false
 ): string {
   const rules: string[] = [];
 
-  if (settings.profanityLevel === 'none') {
+  if (isPartnerRoom) {
     rules.push(
-      '- [욕설·비속어 금지] 욕설·비속어·공격적 표현 없이 담백한 일상 표현만 사용하세요.'
+      '- [연인/다정 대화방 절대 규칙] "쌉소리", "개소리", "닥쳐", "꺼져", "지랄", 욕설·거친 은어를 절대 쓰지 마세요. 또한 친구 단톡방식 "~임", "~함", "ㄹㅇ임", "배신임" 같은 딱딱한 음슴체로 끝내지 말고 부드럽고 다정한 구어체 반말(~해, ~야, ~네, ~다.., ㅎ;, ㅠㅠ)로 말하세요.'
+    );
+  } else if (settings.profanityLevel === 'none') {
+    rules.push(
+      '- [욕설·비속어 금지] 욕설·비속어("쌉소리", "개소리", "지랄" 등)·공격적 표현 없이 담백한 일상 표현만 사용하세요.'
     );
   } else if (settings.profanityLevel === 'mild') {
     rules.push(
-      '- [욕설 절제] 심한 욕설(지랄, 꺼져, 미친, ㅅㅂ, ㅂㅅ 등)은 금지. 대부분 자연스러운 일상어로 쓰고 필요할 때만 아주 가벼운 구어체 감탄을 섞으세요.'
+      '- [욕설 절제] 거친 비속어/욕설(쌉소리, 개소리, 지랄, 꺼져, 미친, ㅅㅂ, ㅂㅅ 등)은 금지. 대부분 자연스러운 일상어로 쓰고 필요할 때만 아주 가벼운 구어체 감탄을 섞으세요.'
     );
   } else {
     rules.push(
@@ -965,18 +1216,29 @@ function detectReplyIssue(params: {
   settings: ToneSettings;
   dna: StyleDna | null;
   forceBanmalCheck: boolean;
+  isPartnerRoom?: boolean;
 }): string | null {
   const joined = params.replyBubbles.join(' ').trim();
   if (!joined) return '빈 응답';
 
-  // 1. Profanity enforcement
-  if (params.settings.profanityLevel === 'none') {
+  // 1. Profanity & Partner-room gentleness enforcement
+  if (params.isPartnerRoom) {
+    if (
+      STRONG_PROFANITY_PATTERNS.some((re) => re.test(joined)) ||
+      ROUGH_SLANG_PATTERNS.some((re) => re.test(joined))
+    ) {
+      return '연인/다정 대화방이므로 거친 표현이나 인터넷 비속어("쌉소리", "개소리", 욕설 등)를 빼고 다정하고 부드러운 말투로 다시 작성하세요.';
+    }
+    if (params.replyBubbles.some((b) => EUMSEUM_ENDING_REGEX.test(b.trim()))) {
+      return '연인 대화방이므로 친구끼리 쓰는 딱딱한 음슴체("~임", "~함", "ㄹㅇ임") 대신 다정하고 부드러운 반말 어미(~해, ~야, ~네, ~다..)로 다시 작성하세요.';
+    }
+  } else if (params.settings.profanityLevel === 'none') {
     if (STRONG_PROFANITY_PATTERNS.some((re) => re.test(joined))) {
       return '비속어가 포함되었습니다. 욕설 없이 담백한 일상 말투로 다시 작성하세요.';
     }
   } else if (params.settings.profanityLevel === 'mild') {
     if (HARSH_PROFANITY_FOR_MILD.some((re) => re.test(joined))) {
-      return '과한 욕설/폭언이 포함되었습니다. 거친 욕설을 빼고 자연스러운 일상 말투로 다시 작성하세요.';
+      return '과한 욕설/비속어가 포함되었습니다. 거친 표현을 빼고 자연스러운 일상 말투로 다시 작성하세요.';
     }
   }
 
@@ -1058,6 +1320,13 @@ function isFormalHonorificRoomPrompt(personaPrompt: string, relationshipPreset: 
   );
 }
 
+function isAffectionatePartnerRoom(personaPrompt: string, relationshipPreset: string): boolean {
+  if (relationshipPreset === 'partner') return true;
+  return /(?:연인|애인|여친|남친|여자친구|남자친구|자기야|여보|다정|달달|사랑|커플|아내|남편)/.test(
+    personaPrompt
+  );
+}
+
 function isGenericDefaultRoomPrompt(personaPrompt: string): boolean {
   const clean = personaPrompt.trim();
   return (
@@ -1067,6 +1336,42 @@ function isGenericDefaultRoomPrompt(personaPrompt: string): boolean {
     clean.includes('단톡방 맥락에 맞게 간결하고 공손하게') ||
     clean.includes('상대방의 메시지에 자연스럽고 친절한 한국어로 답장해')
   );
+}
+
+function isHarshOrEumseumLine(text: string): boolean {
+  const t = text.trim();
+  if (!t) return false;
+  return (
+    STRONG_PROFANITY_PATTERNS.some((re) => re.test(t)) ||
+    ROUGH_SLANG_PATTERNS.some((re) => re.test(t)) ||
+    EUMSEUM_ENDING_REGEX.test(t)
+  );
+}
+
+function filterToneCorpusForRoom(params: {
+  sampleMessages: string[];
+  conversationPairs: ToneConversationPair[];
+  isPartnerRoom: boolean;
+  isFormalRoom: boolean;
+}): {
+  sampleMessages: string[];
+  conversationPairs: ToneConversationPair[];
+  sanitizeDna: boolean;
+} {
+  if (!params.isPartnerRoom && !params.isFormalRoom) {
+    return {
+      sampleMessages: params.sampleMessages,
+      conversationPairs: params.conversationPairs,
+      sanitizeDna: false,
+    };
+  }
+  const cleanSamples = params.sampleMessages.filter((s) => !isHarshOrEumseumLine(s));
+  const cleanPairs = params.conversationPairs.filter((p) => !isHarshOrEumseumLine(p.reply));
+  return {
+    sampleMessages: cleanSamples.length >= 3 ? cleanSamples : params.sampleMessages,
+    conversationPairs: cleanPairs.length >= 2 ? cleanPairs : params.conversationPairs,
+    sanitizeDna: true,
+  };
 }
 
 export function parseReplyBubbles(
@@ -1139,6 +1444,20 @@ export function parseReplyBubbles(
 const STAGE1_CONTENT_PLANNER_SCHEMA = {
   type: 'object',
   properties: {
+    shouldReply: {
+      type: 'boolean',
+      description:
+        '답장 여부. 1:1 대화는 항상 true. 단톡방에서는 나에게 묻거나 부른 내용, 내가 낄 만한 주제면 true, 다른 사람들끼리 잡담/혼잣말/단순 추임새("ㅋㅋ","ㅇㅇ")라 안 껴도 되면 false',
+    },
+    replyTargetSender: {
+      type: 'string',
+      description:
+        '단톡방에서 여러 사람이 말했을 때 내가 주로 답장할 대상 이름 (없거나 1:1이면 빈 문자열 "")',
+    },
+    groupSkipReason: {
+      type: 'string',
+      description: 'shouldReply가 false일 때 건너뛴 이유 1문장 (true이면 빈 문자열 "")',
+    },
     situationAnalysis: {
       type: 'string',
       description: '상대방 메시지의 진짜 의도, 감정, 직전 대화와의 흐름 1문장 요약',
@@ -1154,7 +1473,7 @@ const STAGE1_CONTENT_PLANNER_SCHEMA = {
     },
     targetToneAngle: {
       type: 'string',
-      description: '지금 상황에 어울리는 감정 온도 (예: 무심한 동의, 유쾌한 딴죽, 담백한 거절, 정중한 확인)',
+      description: '지금 상황에 어울리는 감정 온도 (예: 무심한 동의, 유쾌한 딴죽, 담백한 거절, 다정한 위로)',
     },
     mustMentionFacts: {
       type: 'array',
@@ -1170,8 +1489,20 @@ const STAGE1_CONTENT_PLANNER_SCHEMA = {
       items: { type: 'string' },
       description: '실제 내용 계획에 반영한 기억 ID 목록 (무관하면 빈 배열 [])',
     },
+    needsWebSearch: {
+      type: 'boolean',
+      description:
+        '외부 사실 웹 검색 필요 여부. 일상 수다·감정·약속·이미 대화나 기억에 나온 주제면 무조건 false. 대화 속 생소한 고유명사·신작·최신 이슈·실제 사실 정보에 대해 맥락상 가벼운 확인이 꼭 필요할 때만 보수적으로 true',
+    },
+    searchQuery: {
+      type: 'string',
+      description: 'needsWebSearch가 true일 때 짧은 한국어 Google 검색어 (false이면 빈 문자열 "")',
+    },
   },
   required: [
+    'shouldReply',
+    'replyTargetSender',
+    'groupSkipReason',
     'situationAnalysis',
     'replyIntent',
     'coreMeaning',
@@ -1179,6 +1510,8 @@ const STAGE1_CONTENT_PLANNER_SCHEMA = {
     'mustMentionFacts',
     'memoryDecision',
     'usedMemoryIds',
+    'needsWebSearch',
+    'searchQuery',
   ],
 };
 
@@ -1209,6 +1542,9 @@ const STAGE2_STYLE_CANDIDATES_SCHEMA = {
 };
 
 interface Stage1PlanResult {
+  shouldReply: boolean;
+  replyTargetSender: string;
+  groupSkipReason: string;
   situationAnalysis: string;
   replyIntent: string;
   coreMeaning: string;
@@ -1216,15 +1552,32 @@ interface Stage1PlanResult {
   mustMentionFacts: string[];
   memoryDecision: string;
   usedMemoryIds: string[];
+  needsWebSearch: boolean;
+  searchQuery: string;
 }
 
-function parseStage1Plan(rawText: string, fallbackIncoming: string): Stage1PlanResult {
+function parseStage1Plan(
+  rawText: string,
+  fallbackIncoming: string,
+  roomType: 'direct' | 'group'
+): Stage1PlanResult {
   try {
     const parsed = JSON.parse(rawText) as Partial<Stage1PlanResult>;
+    const shouldReply = roomType === 'group' ? parsed.shouldReply !== false : true;
+    const needsWebSearch = Boolean(parsed.needsWebSearch) && Boolean(parsed.searchQuery?.trim());
     return {
-      situationAnalysis: (parsed.situationAnalysis ?? '').trim() || '상대 메시지에 자연스럽게 응대하는 상황',
+      shouldReply,
+      replyTargetSender: typeof parsed.replyTargetSender === 'string' ? parsed.replyTargetSender.trim() : '',
+      groupSkipReason:
+        !shouldReply && typeof parsed.groupSkipReason === 'string'
+          ? parsed.groupSkipReason.trim()
+          : '',
+      situationAnalysis:
+        (parsed.situationAnalysis ?? '').trim() || '상대 메시지에 자연스럽게 응대하는 상황',
       replyIntent: (parsed.replyIntent ?? '').trim() || '자연스러운 반응',
-      coreMeaning: (parsed.coreMeaning ?? '').trim() || `"${fallbackIncoming.slice(0, 80)}"에 자연스럽게 호응하기`,
+      coreMeaning:
+        (parsed.coreMeaning ?? '').trim() ||
+        `"${fallbackIncoming.slice(0, 80)}"에 자연스럽게 호응하기`,
       targetToneAngle: (parsed.targetToneAngle ?? '').trim() || '평소 말투',
       mustMentionFacts: Array.isArray(parsed.mustMentionFacts)
         ? parsed.mustMentionFacts.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
@@ -1233,9 +1586,14 @@ function parseStage1Plan(rawText: string, fallbackIncoming: string): Stage1PlanR
       usedMemoryIds: Array.isArray(parsed.usedMemoryIds)
         ? parsed.usedMemoryIds.filter((x): x is string => typeof x === 'string')
         : [],
+      needsWebSearch,
+      searchQuery: needsWebSearch ? parsed.searchQuery!.trim().slice(0, 80) : '',
     };
   } catch {
     return {
+      shouldReply: true,
+      replyTargetSender: '',
+      groupSkipReason: '',
       situationAnalysis: '상대 메시지에 자연스럽게 응대하는 상황',
       replyIntent: '자연스러운 반응',
       coreMeaning: `"${fallbackIncoming.slice(0, 80)}"에 자연스럽게 호응하기`,
@@ -1243,7 +1601,42 @@ function parseStage1Plan(rawText: string, fallbackIncoming: string): Stage1PlanR
       mustMentionFacts: [],
       memoryDecision: '',
       usedMemoryIds: [],
+      needsWebSearch: false,
+      searchQuery: '',
     };
+  }
+}
+
+async function runConservativeWebSearch(
+  ai: GoogleGenAI,
+  searchQuery: string,
+  incomingText: string
+): Promise<string | null> {
+  const cleanQuery = searchQuery.trim();
+  if (!cleanQuery) return null;
+  try {
+    const interaction = await withTimeout(
+      ai.interactions.create(
+        {
+          model: FALLBACK_MODEL_NAME,
+          input: `검색 키워드: "${cleanQuery}"\n원래 카톡 대화: "${incomingText.slice(0, 200)}"\n위 검색 키워드에 대한 정확한 최신/배경 사실만 1~2문장으로 간결하게 요약하세요.`,
+          system_instruction:
+            '당신은 사실 확인 보조원입니다. 검색 결과를 바탕으로 핵심 사실만 1~2문장(80자 이내)으로 요약하세요. 인사나 사족은 금지합니다.',
+          tools: [{ type: 'google_search' }],
+          store: false,
+        },
+        {
+          retries: { strategy: 'none' },
+          timeout_ms: 3000,
+        }
+      ),
+      3200,
+      'Web search interaction'
+    );
+    const text = (interaction.output_text ?? '').trim();
+    return text ? text.slice(0, 280) : null;
+  } catch {
+    return null;
   }
 }
 
@@ -1300,6 +1693,7 @@ async function rerankStyleCandidates(params: {
   antiExamples: ToneConversationPair[];
   forceBanmalCheck: boolean;
   isFormalRoom: boolean;
+  isPartnerRoom: boolean;
   splitEnabled: boolean;
 }): Promise<{
   bestBubbles: string[];
@@ -1335,8 +1729,10 @@ async function rerankStyleCandidates(params: {
   );
   const candEmbeddings =
     params.styleCentroid || rejectedStrings.length > 0
-      ? await getOrComputeEmbeddings(params.ai, textsToEmbed, 12, 1400)
+      ? await getOrComputeEmbeddings(params.ai, textsToEmbed, 12, 900)
       : new Map<string, number[]>();
+
+  const UNSEEN_AI_FILLERS = ['혹시', '사실', '근데 말이야', '아무튼', '솔직히 말하면'];
 
   const scored = normalized.map((cand) => {
     let score = 52;
@@ -1349,7 +1745,7 @@ async function rerankStyleCandidates(params: {
       score += Math.round(scaled * 32);
     }
 
-    // 2. Register check
+    // 2. Register check & partner gentleness guard
     const hasPolite = POLITE_ENDING_REGEX.test(cand.joined);
     if (params.forceBanmalCheck) {
       score += hasPolite ? -48 : 14;
@@ -1359,7 +1755,19 @@ async function rerankStyleCandidates(params: {
       score += politeOrSafe ? 14 : -30;
     }
 
-    // 3. Style DNA length, multi-bubble, punctuation, and ending habits
+    if (params.isPartnerRoom) {
+      if (
+        STRONG_PROFANITY_PATTERNS.some((re) => re.test(cand.joined)) ||
+        ROUGH_SLANG_PATTERNS.some((re) => re.test(cand.joined))
+      ) {
+        score -= 65;
+      }
+      if (cand.bubbles.some((b) => EUMSEUM_ENDING_REGEX.test(b.trim()))) {
+        score -= 45;
+      }
+    }
+
+    // 3. Style DNA length, multi-bubble, punctuation, lexical habit, and ending habits
     if (params.dna) {
       const avgBubbleLen =
         cand.bubbles.reduce((acc, b) => acc + b.length, 0) / cand.bubbles.length;
@@ -1381,12 +1789,24 @@ async function rerankStyleCandidates(params: {
       if (params.dna.periodEndRatePct <= 4 && /\.$/.test(cand.joined)) {
         score -= 14;
       }
+      if (params.dna.tildeRatePct <= 3 && /~/.test(cand.joined)) {
+        score -= 10;
+      }
+      if (params.dna.ellipsisRatePct <= 3 && /\.{2,}|…/.test(cand.joined)) {
+        score -= 8;
+      }
       if (
         params.dna.noSpaceRatePct >= 40 &&
         cand.joined.length >= 6 &&
         !cand.joined.includes(' ')
       ) {
-        score += 4;
+        score += 5;
+      }
+      if (params.dna.preferredKk && /ㅋ+/.test(cand.joined)) {
+        const kkMatches = cand.joined.match(/ㅋ+/g) ?? [];
+        const targetLen = params.dna.preferredKk.length;
+        const matchedLen = kkMatches.some((m) => Math.abs(Math.min(4, m.length) - targetLen) <= 1);
+        score += matchedLen ? 4 : -4;
       }
 
       const lastBubble = cand.bubbles[cand.bubbles.length - 1] ?? cand.joined;
@@ -1396,6 +1816,28 @@ async function rerankStyleCandidates(params: {
       });
       if (matchesTopEnding) {
         score += 8;
+      }
+
+      // Characteristic user vocabulary overlap (+3 per hit, max +9)
+      let sigHits = 0;
+      for (const tok of params.dna.topSignatureTokens) {
+        if (cand.joined.includes(tok)) {
+          sigHits++;
+        }
+      }
+      if (sigHits > 0) {
+        score += Math.min(9, sigHits * 3);
+      }
+
+      // Penalize textbook AI transition words if absent from user's signature style
+      for (const filler of UNSEEN_AI_FILLERS) {
+        if (
+          cand.joined.includes(filler) &&
+          !params.dna.topSignatureTokens.some((t) => t.includes(filler))
+        ) {
+          score -= 10;
+          break;
+        }
       }
     }
 
@@ -1418,6 +1860,7 @@ async function rerankStyleCandidates(params: {
       settings: params.settings,
       dna: params.dna,
       forceBanmalCheck: params.forceBanmalCheck,
+      isPartnerRoom: params.isPartnerRoom,
     });
     if (issue) {
       score -= 38;
@@ -1460,24 +1903,54 @@ async function runTwoStageStyleReplyPipeline(params: {
   memories?: PersonaMemory[];
   extraInstruction?: string;
 }): Promise<{
+  shouldReply: boolean;
+  groupSkipReason: string | null;
   replyText: string;
   replyBubbles: string[];
   modelUsed: string;
   insights: ReplyInsights;
 }> {
   const pipelineStartedAt = Date.now();
+  const isFormalRoom = isFormalHonorificRoomPrompt(
+    params.personaPrompt,
+    params.relationshipPreset
+  );
+  const isPartnerRoom =
+    !isFormalRoom &&
+    isAffectionatePartnerRoom(params.personaPrompt, params.relationshipPreset);
+
+  const sanitizedCorpus = filterToneCorpusForRoom({
+    sampleMessages: params.sampleMessages,
+    conversationPairs: params.conversationPairs,
+    isPartnerRoom,
+    isFormalRoom,
+  });
+
   const recentOutgoingTurns = extractRecentOutgoingTurns(params.contextMessages, 6);
-  const dna = computeStyleDna(params.sampleMessages, params.conversationPairs);
+  const rawDna = computeStyleDna(
+    sanitizedCorpus.sampleMessages,
+    sanitizedCorpus.conversationPairs
+  );
+  const dna: StyleDna | null =
+    rawDna && (isPartnerRoom || isFormalRoom)
+      ? {
+          ...rawDna,
+          topEndings: rawDna.topEndings.filter((e) => e !== '~임/~함/~음'),
+          topShortReactions: rawDna.topShortReactions.filter((t) => !isHarshOrEumseumLine(t)),
+          topSignatureTokens: rawDna.topSignatureTokens.filter((t) => !isHarshOrEumseumLine(t)),
+        }
+      : rawDna;
+
   const recentContextLines = params.contextMessages
     .slice(-3)
     .map((m) => `${m.direction === 'outgoing' ? '나' : m.senderName}: ${m.content}`);
 
-  // Start style pair retrieval & centroid in background while only blocking Stage 1 on memory retrieval
+  // Start style pair retrieval & centroid in background while blocking Stage 1 on memory retrieval
   const pairSelectionPromise =
-    params.conversationPairs.length > 0
+    sanitizedCorpus.conversationPairs.length > 0
       ? selectRelevantPairsSemantic({
           ai: params.ai,
-          pairs: params.conversationPairs,
+          pairs: sanitizedCorpus.conversationPairs,
           incomingText: params.incomingText,
           recentContextLines,
           recentOutgoingTurns,
@@ -1491,8 +1964,8 @@ async function runTwoStageStyleReplyPipeline(params: {
 
   const styleCentroidPromise = computeUserStyleCentroid({
     ai: params.ai,
-    sampleMessages: params.sampleMessages,
-    pairs: params.conversationPairs,
+    sampleMessages: sanitizedCorpus.sampleMessages,
+    pairs: sanitizedCorpus.conversationPairs,
   });
 
   const memorySelection = await selectRelevantMemoriesStrict({
@@ -1506,13 +1979,9 @@ async function runTwoStageStyleReplyPipeline(params: {
   });
 
   const hasTrainedTone =
-    params.sampleMessages.length >= 2 ||
-    params.conversationPairs.length >= 2 ||
+    sanitizedCorpus.sampleMessages.length >= 2 ||
+    sanitizedCorpus.conversationPairs.length >= 2 ||
     Boolean(params.styleSummary?.trim());
-  const isFormalRoom = isFormalHonorificRoomPrompt(
-    params.personaPrompt,
-    params.relationshipPreset
-  );
   const forceBanmalCheck =
     hasTrainedTone && Boolean(dna?.isPredominantlyBanmal) && !isFormalRoom;
 
@@ -1525,19 +1994,32 @@ async function runTwoStageStyleReplyPipeline(params: {
     return `[${speaker}]: ${m.content}`;
   });
 
+  const hasMultiLineBurst = params.incomingText.includes('\n');
+  const relationshipGuide = isFormalRoom
+    ? `[관계·어조 최우선] 정중한 예의가 필요한 상대입니다 (${params.personaPrompt}).`
+    : isPartnerRoom
+      ? `[관계·어조 최우선 — 연인/다정한 대화방] ${params.personaPrompt}\n- 상대는 다정하게 대해야 할 연인/소중한 사이입니다. 거친 비속어('쌉소리', '개소리' 등)나 친구 단톡방식 '~임/~함' 어투를 배제하고 따뜻하고 부드러운 의도로 답하세요.`
+      : !isGenericDefaultRoomPrompt(params.personaPrompt)
+        ? `[방 관계·페르소나 지침] ${params.personaPrompt}`
+        : hasTrainedTone
+          ? '[관계] 편안한 일반/지인 대화입니다.'
+          : `[관계 지침] ${params.personaPrompt}`;
+
   // =========================================================================
-  // STAGE 1: Content & Situational Planner (Decoupled from style imitation)
+  // STAGE 1: Content, Group-Selectivity & Web-Search Planner
   // =========================================================================
   const plannerSys = [
     '당신은 대화 맥락 분석가입니다. 답장의 말투를 꾸미지 말고, 오직 상대방 메시지의 의도와 지금 상황에서 전달해야 할 핵심 뜻(coreMeaning)만 정확하게 결정하세요.',
     params.roomType === 'group'
-      ? `채팅방 유형: 여러 명이 있는 카카오톡 단톡방("${params.roomDisplayName}")`
-      : `채팅방 유형: "${params.roomDisplayName}"님과의 1:1 대화`,
-    isFormalRoom
-      ? `[관계] 정중한 예의가 필요한 상대입니다 (${params.personaPrompt}).`
-      : hasTrainedTone
-        ? '[관계] 일반/지인 대화입니다.'
-        : `[관계 지침] ${params.personaPrompt}`,
+      ? `채팅방 유형: 여러 명이 있는 카카오톡 단톡방("${params.roomDisplayName}")\n` +
+        '- [단톡방 취사선택 규칙] 1) 나에게 직접 묻거나 호출했거나, 직전 내 말에 대한 반응이거나, 내가 자연스럽게 대화에 낄 만한 질문/화제면 shouldReply=true로 답하고 replyTargetSender에 주된 대상 이름을 적으세요.\n' +
+        '- 2) 다른 사람 둘(예: A와 B)끼리 자기들 사정으로 대화 중이거나, 내가 굳이 반응 안 해도 흐름상 자연스러운 단순 감탄/추임새("ㅋㅋ", "ㅇㅇ", "ㄷㄷ")만 오간 경우에만 shouldReply=false로 판단하고 groupSkipReason에 이유를 적으세요.\n' +
+        '- 3) 여러 발신자나 여러 줄이 한 번에 들어와도 반드시 가장 핵심 대상·주제 하나에 맞춰 한 번만 답장 계획을 세우세요.'
+      : `채팅방 유형: "${params.roomDisplayName}"님과의 1:1 대화 (shouldReply는 항상 true)`,
+    hasMultiLineBurst
+      ? '[연속 다중 줄 안내] 아래 메시지는 상대가 연속으로 띄어 보낸 한 턴의 발화입니다. 줄마다 따로 대꾸하지 말고 전체 문맥을 하나로 묶어 통합된 coreMeaning 1개만 세우세요.'
+      : '',
+    relationshipGuide,
     memoryBlock,
     params.myStatusNote?.trim()
       ? `[내 현재 상태 메모] ${params.myStatusNote.trim()} (상대가 지금 뭐 하냐거나 일정·연락 가능 여부를 물었을 때만 반영)`
@@ -1547,7 +2029,7 @@ async function runTwoStageStyleReplyPipeline(params: {
     params.extraInstruction?.trim()
       ? `[사용자 추가 요청] ${params.extraInstruction.trim()}`
       : '',
-    '규칙: 관련 없는 장기 기억이나 상태 메모는 억지로 끼워 넣지 말고 usedMemoryIds를 []로 두세요. coreMeaning은 순수 의미 1문장으로만 적으세요.',
+    '규칙: 관련 없는 장기 기억이나 상태 메모는 억지로 끼워 넣지 말고 usedMemoryIds를 []로 두세요. 또한 needsWebSearch는 기본적으로 false로 두되, 대화에 나온 생소한 고유명사·최신 이슈·실제 사실 정보에 대해 맥락상 가벼운 확인이 꼭 필요할 때만 보수적으로 true로 두고 searchQuery를 짧게 적으세요.',
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -1556,7 +2038,7 @@ async function runTwoStageStyleReplyPipeline(params: {
     historyLines.length > 0
       ? `[최근 대화 흐름 (${historyLines.length}건)]\n${historyLines.join('\n')}`
       : '[최근 대화 없음]',
-    `[방금 도착한 메시지]\n[${params.incomingSender}]: ${params.incomingText}`,
+    `[방금 도착한 메시지${hasMultiLineBurst ? ' (연속 발화 합본 — 한 턴으로 처리)' : ''}]\n[${params.incomingSender}]: ${params.incomingText}`,
   ].join('\n\n');
 
   const stage1Raw = await runInteractionWithFallback(params.ai, {
@@ -1564,26 +2046,73 @@ async function runTwoStageStyleReplyPipeline(params: {
     systemInstruction: plannerSys,
     schema: STAGE1_CONTENT_PLANNER_SCHEMA,
     preferFastModel: true,
-    primaryTimeoutMs: 4800,
-    fallbackTimeoutMs: 4800,
+    primaryTimeoutMs: 13000,
+    fallbackTimeoutMs: 16000,
+  }).catch((err) => {
+    if (!isTransientHighDemandError(err)) {
+      throw err;
+    }
+    return { text: '', modelUsed: FALLBACK_MODEL_NAME };
   });
 
-  const plan = parseStage1Plan(stage1Raw.text, params.incomingText);
+  const plan = parseStage1Plan(stage1Raw.text, params.incomingText, params.roomType);
 
-  // Now collect Stage 2 retrieval results (most/all already finished during Stage 1)
-  const [pairSelection, styleCentroid] = await Promise.all([
+  if (params.roomType === 'group' && !plan.shouldReply) {
+    // Still await background tasks gracefully or skip Stage 2 immediately
+    void pairSelectionPromise.catch(() => null);
+    void styleCentroidPromise.catch(() => null);
+    const usedMemSet = new Set(plan.usedMemoryIds);
+    const usedMemories = memorySelection.memories
+      .filter((m) => usedMemSet.has(m.id))
+      .map((m) => ({ id: m.id, title: m.title, scope: m.scope }));
+
+    return {
+      shouldReply: false,
+      groupSkipReason: plan.groupSkipReason || '단톡방 내 다른 참여자 간 대화 또는 단순 추임새로 판단해 생략',
+      replyText: '',
+      replyBubbles: [],
+      modelUsed: stage1Raw.modelUsed || FALLBACK_MODEL_NAME,
+      insights: {
+        situationAnalysis: plan.situationAnalysis,
+        replyIntent: plan.replyIntent || '단톡방 맥락상 침묵/생략',
+        coreMeaning: plan.coreMeaning,
+        memoryDecision:
+          memorySelection.memories.length === 0
+            ? '현재 대화와 무관해 장기 기억 0건 참조'
+            : plan.memoryDecision || '사용 안 함',
+        usedMemories,
+        matchedPairsCount: 0,
+        pipelineMode: 'two_stage_rerank',
+        retrievalMethod: memorySelection.method,
+        groupSkipReason:
+          plan.groupSkipReason || '단톡방 내 다른 참여자 간 대화로 판단해 답장을 생략했습니다.',
+      },
+    };
+  }
+
+  // Run conservative Google Search (3.2s budget, fail-open) concurrently with Stage 2 prep
+  const webSearchPromise =
+    plan.needsWebSearch && plan.searchQuery
+      ? runConservativeWebSearch(params.ai, plan.searchQuery, params.incomingText)
+      : Promise.resolve(null);
+
+  const [pairSelection, styleCentroid, webSearchSummary] = await Promise.all([
     pairSelectionPromise,
     styleCentroidPromise,
+    webSearchPromise,
   ]);
 
   // =========================================================================
-  // STAGE 2: Pure Style Translator & 4-Candidate Generator (Zero memory/AI noise)
+  // STAGE 2: Pure Style Translator & 4-Candidate Generator
   // =========================================================================
   const recentNorms = new Set(recentOutgoingTurns.map(normalizeForSimilarity));
-  const rawSamples = params.sampleMessages
-    .map((s) => s.trim())
-    .filter((s) => s && !recentNorms.has(normalizeForSimilarity(s)))
-    .slice(0, 14);
+  const rawSamples = selectRepresentativeSamples({
+    sampleMessages: sanitizedCorpus.sampleMessages,
+    incomingText: params.incomingText,
+    recentNorms,
+    dna,
+    limit: 22,
+  });
 
   const effectiveSplit = params.splitReplyEnabled && params.settings.splitLevel !== 'single';
   const maxBubbles = effectiveSplit ? (params.settings.splitLevel === 'frequent' ? 3 : 2) : 1;
@@ -1615,13 +2144,19 @@ async function runTwoStageStyleReplyPipeline(params: {
           .join('\n\n')
       : '';
 
+  const roomStyleOverrideBlock = isFormalRoom
+    ? `[방 관계 제약 — 말투 샘플보다 우선]\n직장/격식 대화방("${params.personaPrompt}")이므로 반드시 예의를 갖춘 존댓말(해요체/합쇼체)로 변환하세요.`
+    : isPartnerRoom
+      ? `[방 관계·호칭 최우선 규칙 — 말투 학습 샘플보다 우선]\n이 대화방은 연인/다정한 사이("${params.personaPrompt}")입니다.\n- 아래 학습 데이터에 다른 친구방에서 온 거친 비속어('쌉소리', '개소리' 등)나 무뚝뚝한 음슴체('~임', '~함', 'ㄹㅇ임', '배신임')가 있더라도 이 방에서는 절대 쓰지 마세요.\n- 띄어쓰기 생략이나 짧은 호흡 같은 기본 리듬만 살리고, 다정하고 부드러운 구어체 반말(~해, ~야, ~네, ~다.., ㅎ;, ㅠㅠ)로 답하세요.`
+      : !isGenericDefaultRoomPrompt(params.personaPrompt)
+        ? `[방 관계·페르소나 규칙]\n${params.personaPrompt}`
+        : '';
+
   const buildStage2Sys = (retryHint?: string) =>
     [
       '당신은 AI 챗봇이 아니라, 아래 [핵심 전달 뜻]을 실제 한국인 사용자 본인의 카카오톡 말투로 번역해 내는 [말투 변환기]입니다.',
-      'AI 비서 특유의 친절함, 설명조("그렇구나!", "재밌어 보이네", "좋은 생각이다"), 과한 감탄사(!)를 완전히 버리고, 아래 실측 문체 지문과 실제 예시처럼 툭 던지듯 작성하세요.',
-      isFormalRoom
-        ? `[방 관계 제약] 직장/격식 대화방이므로 반드시 예의를 갖춘 존댓말(해요체/합쇼체)로 변환하세요.`
-        : '',
+      'AI 비서 특유의 친절함, 설명조("그렇구나!", "재밌어 보여!", "좋은 생각이다"), 과한 감탄사(!)를 완전히 버리고, 실제 사람처럼 짧고 툭 던지듯 작성하세요.',
+      roomStyleOverrideBlock,
       formatStyleDnaBlock(dna),
       params.styleSummary?.trim()
         ? `[말투 핵심 요약${params.toneName ? `: "${params.toneName}"` : ''}]\n${params.styleSummary.trim()}`
@@ -1629,7 +2164,7 @@ async function runTwoStageStyleReplyPipeline(params: {
       rawSamples.length > 0
         ? `[내 실제 카톡 발화 샘플 (${rawSamples.length}개)]\n${rawSamples.map((l) => `- ${l}`).join('\n')}`
         : '',
-      buildToneModerationRules(params.settings, recentOutgoingTurns, dna),
+      buildToneModerationRules(params.settings, recentOutgoingTurns, dna, isPartnerRoom),
       `[후보 생성 규칙]\n서로 다른 결(1: 초단문/리액션형, 2: 평소 리듬형, 3: 티키타카 되묻기형, 4: 무심·담백형)로 4개의 후보를 만드세요. ${splitRule}`,
       retryHint ? `[재작성 필수 지침]\n${retryHint}` : '',
     ]
@@ -1643,24 +2178,50 @@ async function runTwoStageStyleReplyPipeline(params: {
     shortContextTail
       ? `[직전 대화 톤 참고 (내용 연결용 — 직전 내 어투가 어색했어도 무시하고 내 실제 말투만 쓰세요)]\n${shortContextTail}`
       : '',
-    `[방금 받은 상대 메시지]\n[${params.incomingSender}]: ${params.incomingText}`,
-    `[1단계에서 확정된 답장 계획]\n- 상황 파악: ${plan.situationAnalysis}\n- 전달할 핵심 뜻(coreMeaning): ${plan.coreMeaning}\n- 반응 결: ${plan.targetToneAngle}` +
+    `[방금 받은 상대 메시지${hasMultiLineBurst ? ' (연속 줄 합본 — 한 턴으로 한 번만 답장)' : ''}]\n[${params.incomingSender}]: ${params.incomingText}`,
+    webSearchSummary
+      ? `[참고 배경 지식 (웹 검색 — 검색했다고 티 내지 말고 원래 아는 것처럼 내 말투로 1줄만 가볍게 녹이세요)]\n${webSearchSummary}`
+      : '',
+    `[1단계에서 확정된 답장 계획]\n- 상황 파악: ${plan.situationAnalysis}` +
+      (plan.replyTargetSender ? `\n- 주된 답장 대상: ${plan.replyTargetSender}` : '') +
+      `\n- 전달할 핵심 뜻(coreMeaning): ${plan.coreMeaning}\n- 반응 결: ${plan.targetToneAngle}` +
       (plan.mustMentionFacts.length > 0
         ? `\n- 반드시 포함할 팩트: ${plan.mustMentionFacts.join(', ')}`
         : ''),
-    '위 [전달할 핵심 뜻]을 빠뜨리지 않으면서, 내 실제 카톡 말투로 번역한 4가지 후보(candidates)를 생성하세요.',
+    '위 [전달할 핵심 뜻]을 빠뜨리지 않으면서(여러 줄 메시지도 한 번의 통합 답장으로), 내 실제 카톡 말투로 번역한 4가지 후보(candidates)를 생성하세요.',
   ]
     .filter(Boolean)
     .join('\n\n');
 
-  const stage2Raw = await runInteractionWithFallback(params.ai, {
-    input: stage2Input,
-    systemInstruction: buildStage2Sys(),
-    schema: STAGE2_STYLE_CANDIDATES_SCHEMA,
-    thinkingLevel: 'low',
-    primaryTimeoutMs: 7500,
-    fallbackTimeoutMs: 6000,
-  });
+  let stage2Raw: { text: string; modelUsed: string };
+  try {
+    stage2Raw = await runInteractionWithFallback(params.ai, {
+      input: stage2Input,
+      systemInstruction: buildStage2Sys(),
+      schema: STAGE2_STYLE_CANDIDATES_SCHEMA,
+      thinkingLevel: 'low',
+      primaryTimeoutMs: 14000,
+      fallbackTimeoutMs: 17000,
+    });
+  } catch (stage2Err) {
+    if (!isTransientHighDemandError(stage2Err)) {
+      throw stage2Err;
+    }
+    // Lightweight emergency rescue without heavy sample/pair payload so Android bridge doesn't 500
+    stage2Raw = await runInteractionWithFallback(params.ai, {
+      input: `상대 메시지: ${params.incomingText}\n전달 뜻: ${plan.coreMeaning}\n한국인 실제 카톡 말투로 짧은 후보 2개 생성`,
+      systemInstruction: [
+        roomStyleOverrideBlock || '자연스러운 한국어 카카오톡 말투로 답장하세요.',
+        params.styleSummary?.trim() ? `말투: ${params.styleSummary.trim().slice(0, 400)}` : '',
+        splitRule,
+      ]
+        .filter(Boolean)
+        .join('\n\n'),
+      schema: STAGE2_STYLE_CANDIDATES_SCHEMA,
+      preferFastModel: true,
+      fallbackTimeoutMs: 14000,
+    });
+  }
 
   if (!stage2Raw.text) {
     const err = new Error('AI가 빈 응답을 반환했습니다. 다시 시도해 주세요.') as Error & {
@@ -1686,6 +2247,7 @@ async function runTwoStageStyleReplyPipeline(params: {
     antiExamples: pairSelection.antiExamples,
     forceBanmalCheck,
     isFormalRoom,
+    isPartnerRoom,
     splitEnabled: params.splitReplyEnabled,
   });
 
@@ -1694,7 +2256,7 @@ async function runTwoStageStyleReplyPipeline(params: {
   // Safety rescue if even the top-ranked candidate triggered a hard defect (time-budgeted)
   if (
     (replyBubbles.length === 0 || ranked.hardIssue) &&
-    Date.now() - pipelineStartedAt < 9500
+    Date.now() - pipelineStartedAt < 25000
   ) {
     const rescueIssue = ranked.hardIssue || '더 자연스러운 내 카톡 말투로 4개 후보를 다시 생성하세요.';
     const rescueRaw = await runInteractionWithFallback(params.ai, {
@@ -1704,7 +2266,7 @@ async function runTwoStageStyleReplyPipeline(params: {
       systemInstruction: buildStage2Sys(rescueIssue),
       schema: STAGE2_STYLE_CANDIDATES_SCHEMA,
       preferFastModel: true,
-      fallbackTimeoutMs: 4500,
+      fallbackTimeoutMs: 13000,
     }).catch(() => null);
     if (rescueRaw?.text) {
       const rescueCandidates = parseStyleCandidates(rescueRaw.text);
@@ -1719,6 +2281,7 @@ async function runTwoStageStyleReplyPipeline(params: {
           antiExamples: pairSelection.antiExamples,
           forceBanmalCheck,
           isFormalRoom,
+          isPartnerRoom,
           splitEnabled: params.splitReplyEnabled,
         });
         if (reRanked.bestBubbles.length > 0) {
@@ -1740,6 +2303,8 @@ async function runTwoStageStyleReplyPipeline(params: {
     .map((m) => ({ id: m.id, title: m.title, scope: m.scope }));
 
   return {
+    shouldReply: true,
+    groupSkipReason: null,
     replyText: replyBubbles.join('\n'),
     replyBubbles,
     modelUsed,
@@ -1761,6 +2326,8 @@ async function runTwoStageStyleReplyPipeline(params: {
         pairSelection.method === 'semantic' || memorySelection.method === 'semantic'
           ? 'semantic'
           : 'lexical',
+      webSearchQuery: webSearchSummary ? plan.searchQuery : null,
+      groupSkipReason: null,
     },
   };
 }
@@ -1776,6 +2343,8 @@ export async function generateKakaoReply(params: {
   memories?: PersonaMemory[];
   extraInstruction?: string;
 }): Promise<{
+  shouldReply: boolean;
+  groupSkipReason: string | null;
   replyText: string;
   replyBubbles: string[];
   modelUsed: string;

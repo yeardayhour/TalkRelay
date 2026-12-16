@@ -8,8 +8,10 @@ import {
   Download,
   FolderOpen,
   KeyRound,
+  ShieldAlert,
   Smartphone,
 } from 'lucide-react';
+import { apiFetch } from '../lib/api.ts';
 import type { BridgeSettings } from '../types.ts';
 
 interface AndroidProjectFile {
@@ -37,12 +39,14 @@ export const AndroidStudioView: React.FC<AndroidStudioViewProps> = ({
   const [revealedToken, setRevealedToken] = useState<string | null>(null);
   const [rotating, setRotating] = useState(false);
   const [showBridgeOptions, setShowBridgeOptions] = useState(false);
+  const [confirmRotateOpen, setConfirmRotateOpen] = useState(false);
+  const [confirmRotateAck, setConfirmRotateAck] = useState(false);
 
   useEffect(() => {
     let active = true;
     setLoadingFiles(true);
     setFilesError(null);
-    fetch('api/android/files')
+    apiFetch('api/android/files')
       .then(async (res) => {
         if (!res.ok) throw new Error('안드로이드 프로젝트 파일을 불러오지 못했습니다.');
         return res.json();
@@ -100,10 +104,13 @@ export const AndroidStudioView: React.FC<AndroidStudioViewProps> = ({
   };
 
   const handleGenerateToken = async () => {
+    if (!confirmRotateAck) return;
     setRotating(true);
     try {
       const res = await onRotateToken();
       setRevealedToken(res.token);
+      setConfirmRotateOpen(false);
+      setConfirmRotateAck(false);
     } finally {
       setRotating(false);
     }
@@ -118,7 +125,7 @@ export const AndroidStudioView: React.FC<AndroidStudioViewProps> = ({
             안드로이드 단독 실행 앱 (TalkRelayAndroid)
           </h1>
           <p className="mt-1 text-sm text-slate-600">
-            웹 서버 없이 휴대폰에서 직접 카카오톡 알림을 감지(<span className="font-mono">NotificationListenerService</span>)해 최대 200건 대화 기억, 대답 텀·연속 카톡 묶기, 한 줄씩 말풍선 분할 전송(<span className="font-mono">RemoteInput</span>), 알림창 기록 유지, 수집 모드까지 지원하는 완성형 Android Studio 프로젝트입니다.
+            웹 서버 없이 휴대폰에서 직접 카카오톡 알림을 감지(<span className="font-mono">NotificationListenerService</span>)해 최대 200건 대화 기억, 대답 텀·연속 카톡 묶기, 한 줄씩 말풍선 분할 전송(<span className="font-mono">RemoteInput</span>), 알림창 기록 유지까지 지원하는 완성형 Android Studio 프로젝트입니다.
           </p>
         </div>
 
@@ -324,14 +331,72 @@ export const AndroidStudioView: React.FC<AndroidStudioViewProps> = ({
                   <button
                     type="button"
                     disabled={rotating}
-                    onClick={handleGenerateToken}
-                    className="text-xs font-semibold text-slate-900 hover:underline shrink-0"
+                    onClick={() => {
+                      setConfirmRotateAck(false);
+                      setConfirmRotateOpen((v) => !v);
+                    }}
+                    className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-100 shrink-0"
                   >
-                    {rotating ? '발급 중...' : '토큰 발급'}
+                    {bridge.hasToken ? '토큰 재발급...' : '토큰 발급...'}
                   </button>
                 </div>
               </div>
             </div>
+
+            {confirmRotateOpen && (
+              <div className="rounded-xl border border-red-200 bg-red-50/80 p-4 space-y-3">
+                <div className="flex items-start gap-2.5 text-xs text-red-900">
+                  <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-red-600" aria-hidden="true" />
+                  <div className="space-y-1">
+                    <p className="font-bold">
+                      {bridge.hasToken
+                        ? '브릿지 토큰 재발급 확인 (오클릭 방지)'
+                        : '새 브릿지 토큰 발급 확인'}
+                    </p>
+                    <p className="leading-relaxed text-red-800">
+                      {bridge.hasToken
+                        ? '새 토큰을 발급하면 현재 휴대폰에 설치된 TalkRelay 앱의 기존 토큰이 즉시 무효화되어 브릿지 연결이 끊깁니다. 새 토큰을 넣어 APK를 다시 빌드·설치할 때만 진행해 주세요.'
+                        : '새 토큰을 발급한 뒤에는 반드시 아래 ZIP 파일이나 local.properties에 토큰을 넣어 안드로이드 앱을 빌드해야 연결됩니다.'}
+                    </p>
+                  </div>
+                </div>
+
+                <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-red-200 bg-white px-3 py-2 text-xs font-medium text-slate-800">
+                  <input
+                    type="checkbox"
+                    checked={confirmRotateAck}
+                    onChange={(e) => setConfirmRotateAck(e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-300 accent-red-600"
+                  />
+                  <span>
+                    {bridge.hasToken
+                      ? '기존 안드로이드 앱의 브릿지 연결이 즉시 끊어지는 것을 확인했습니다.'
+                      : '새 브릿지 토큰을 발급하여 앱 빌드에 적용할 것을 확인했습니다.'}
+                  </span>
+                </label>
+
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmRotateOpen(false);
+                      setConfirmRotateAck(false);
+                    }}
+                    className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  >
+                    취소
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!confirmRotateAck || rotating}
+                    onClick={handleGenerateToken}
+                    className="rounded-lg bg-red-600 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    {rotating ? '발급 중...' : '확인 · 새 토큰 발급'}
+                  </button>
+                </div>
+              </div>
+            )}
 
             {revealedToken && (
               <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
