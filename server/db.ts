@@ -623,10 +623,16 @@ function parseConversationPairs(raw: string | null | undefined): ToneConversatio
           typeof x.sentDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(x.sentDate.trim())
             ? x.sentDate.trim()
             : undefined;
+        const context =
+          typeof x.context === 'string' && x.context.trim() ? x.context.trim() : undefined;
+        const chunkId =
+          typeof x.chunkId === 'string' && x.chunkId.trim() ? x.chunkId.trim() : undefined;
         return {
           id: typeof x.id === 'string' && x.id.trim() ? x.id : `pair_${idx}_${crypto.randomUUID().slice(0, 6)}`,
           incoming: x.incoming.trim(),
           reply: x.reply.trim(),
+          ...(context ? { context } : {}),
+          ...(chunkId ? { chunkId } : {}),
           rejectedReply:
             typeof x.rejectedReply === 'string' && x.rejectedReply.trim()
               ? x.rejectedReply.trim()

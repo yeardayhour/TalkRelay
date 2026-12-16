@@ -80,10 +80,12 @@ interface AnalyzedTraits {
   punctuationHabit: string;
   sentenceLength: string;
   vocabularyTone: string;
+  conversationFrame?: string;
 }
 
 interface ExtractedKakaoStats {
   totalMyMessages: number;
+  chunkCount: number;
   avgLength: number;
   recentAvgLength: number;
   multiBubblePct: number;
@@ -167,6 +169,27 @@ function parseDateTokensToIso(
   const ts = Date.UTC(y, m - 1, d);
   const iso = `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
   return { iso, ts };
+}
+
+function parseTimeTokensToMs(
+  baseDateTs: number | undefined,
+  meridiemRaw: string | undefined,
+  hourRaw: string,
+  minRaw: string
+): number | undefined {
+  if (baseDateTs === undefined) return undefined;
+  let h = Number(hourRaw);
+  const m = Number(minRaw);
+  if (!Number.isFinite(h) || !Number.isFinite(m) || h < 0 || h > 23 || m < 0 || m > 59) {
+    return undefined;
+  }
+  const mer = (meridiemRaw ?? '').trim().toUpperCase();
+  if (mer === '오후' || mer === 'PM') {
+    if (h < 12) h += 12;
+  } else if (mer === '오전' || mer === 'AM') {
+    if (h === 12) h = 0;
+  }
+  return baseDateTs + (h * 60 + m) * 60_000;
 }
 
 function detectSpeakersFromKakaoText(rawText: string): Array<{ name: string; count: number }> {
@@ -276,11 +299,11 @@ function extractKakaoDataForSpeaker(
   const dateDividerKorRegex =
     /^-*\s*(\d{4})년\s+(\d{1,2})월\s+(\d{1,2})일(?:\s+[가-힣]+요일)?\s*-*$/;
   const dateDividerDotRegex = /^-*\s*(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})\.?\s*-*$/;
-  const pcRegex = /^\[([^\]]+)\]\s+\[(?:오전|오후|AM|PM)\s*\d{1,2}:\d{2}\]\s*(.+)$/;
+  const pcRegex = /^\[([^\]]+)\]\s+\[(오전|오후|AM|PM)\s*(\d{1,2}):(\d{2})\]\s*(.+)$/;
   const mobileRegex =
-    /^(\d{4})년\s+(\d{1,2})월\s+(\d{1,2})일\s+(?:오전|오후)\s+\d{1,2}:\d{2},\s*([^:]+?)\s*:\s*(.+)$/;
+    /^(\d{4})년\s+(\d{1,2})월\s+(\d{1,2})일\s+(오전|오후)\s+(\d{1,2}):(\d{2}),\s*([^:]+?)\s*:\s*(.+)$/;
   const mobileDotRegex =
-    /^(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})\.?\s+(?:(?:오전|오후|AM|PM)\s+)?\d{1,2}:\d{2},\s*([^:]+?)\s*:\s*(.+)$/;
+    /^(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})\.?\s+(?:(오전|오후|AM|PM)\s+)?(\d{1,2}):(\d{2}),\s*([^:]+?)\s*:\s*(.+)$/;
   const simpleRegex = /^([^:\[\]]{1,24})\s*:\s*(.+)$/;
   const systemLineRegex =
     /^(?:저장한 날짜\s*:|.+님과 카카오톡 대화|.*님이 (?:들어왔습니다|나갔습니다|메시지를 삭제했습니다)\.?|채팅방 관리자가 메시지를 가렸습니다\.?)$/;
@@ -290,6 +313,7 @@ function extractKakaoDataForSpeaker(
     content: string;
     sentDate?: string;
     timestampMs?: number;
+    exactTs?: number;
   }
 
   const rawParsed: ParsedMsg[] = [];
@@ -324,11 +348,13 @@ function extractKakaoDataForSpeaker(
 
     let sender = '';
     let content = '';
+    let exactTs: number | undefined;
 
     const pcMatch = line.match(pcRegex);
     if (pcMatch) {
       sender = pcMatch[1].trim();
-      content = pcMatch[2].trim();
+      exactTs = parseTimeTokensToMs(currentDateTs, pcMatch[2], pcMatch[3], pcMatch[4]);
+      content = pcMatch[5].trim();
     } else {
       const mobMatch = line.match(mobileRegex);
       if (mobMatch) {
@@ -337,8 +363,9 @@ function extractKakaoDataForSpeaker(
           currentDateIso = parsedDate.iso;
           currentDateTs = parsedDate.ts;
         }
-        sender = mobMatch[4].trim();
-        content = mobMatch[5].trim();
+        exactTs = parseTimeTokensToMs(currentDateTs, mobMatch[4], mobMatch[5], mobMatch[6]);
+        sender = mobMatch[7].trim();
+        content = mobMatch[8].trim();
       } else {
         const mobDotMatch = line.match(mobileDotRegex);
         if (mobDotMatch) {
@@ -347,8 +374,14 @@ function extractKakaoDataForSpeaker(
             currentDateIso = parsedDate.iso;
             currentDateTs = parsedDate.ts;
           }
-          sender = mobDotMatch[4].trim();
-          content = mobDotMatch[5].trim();
+          exactTs = parseTimeTokensToMs(
+            currentDateTs,
+            mobDotMatch[4],
+            mobDotMatch[5],
+            mobDotMatch[6]
+          );
+          sender = mobDotMatch[7].trim();
+          content = mobDotMatch[8].trim();
         } else {
           const simMatch = line.match(simpleRegex);
           if (simMatch) {
@@ -380,6 +413,7 @@ function extractKakaoDataForSpeaker(
       content,
       sentDate: currentDateIso,
       timestampMs: currentDateTs,
+      exactTs: exactTs ?? currentDateTs,
     });
   }
 
@@ -426,39 +460,59 @@ function extractKakaoDataForSpeaker(
     return { ...m, progress };
   });
 
-  // Group consecutive messages by the same speaker into turns
-  const turns: Array<{
+  // Group consecutive messages by the same speaker into bundled turns (splitting on >15 min silence)
+  const TURN_GAP_MS = 15 * 60 * 1000;
+  const SESSION_GAP_MS = 20 * 60 * 1000;
+
+  interface SpeakerTurn {
     sender: string;
+    isMe: boolean;
     lines: string[];
     progress: number;
     sentDate?: string;
-  }> = [];
+    startExactTs?: number;
+    endExactTs?: number;
+  }
+
+  const turns: SpeakerTurn[] = [];
   for (const msg of parsedWithProgress) {
     const prev = turns[turns.length - 1];
-    if (prev && prev.sender === msg.sender) {
+    const gapMs =
+      prev?.endExactTs !== undefined && msg.exactTs !== undefined
+        ? msg.exactTs - prev.endExactTs
+        : 0;
+    const sameBurst =
+      prev &&
+      prev.sender === msg.sender &&
+      prev.lines.length < 8 &&
+      (!prev.sentDate || !msg.sentDate || prev.sentDate === msg.sentDate) &&
+      gapMs >= 0 &&
+      gapMs <= TURN_GAP_MS;
+
+    if (sameBurst) {
       prev.lines.push(msg.content);
       prev.progress = msg.progress;
       if (msg.sentDate) prev.sentDate = msg.sentDate;
+      if (msg.exactTs !== undefined) prev.endExactTs = msg.exactTs;
     } else {
       turns.push({
         sender: msg.sender,
+        isMe: msg.sender === target,
         lines: [msg.content],
         progress: msg.progress,
         sentDate: msg.sentDate,
+        startExactTs: msg.exactTs,
+        endExactTs: msg.exactTs,
       });
     }
   }
 
   const myMessagesWithMeta: Array<{ text: string; progress: number; sentDate?: string }> = [];
-  const extractedPairsWithMeta: Array<ToneConversationPair & { progress: number }> = [];
-  const richExcerptsWithMeta: Array<{ text: string; progress: number }> = [];
   let myTurnCount = 0;
   let multiBubbleTurns = 0;
 
-  for (let i = 0; i < turns.length; i++) {
-    const turn = turns[i];
-    if (turn.sender !== target) continue;
-
+  for (const turn of turns) {
+    if (!turn.isMe) continue;
     myTurnCount++;
     if (turn.lines.length >= 2) {
       multiBubbleTurns++;
@@ -466,51 +520,195 @@ function extractKakaoDataForSpeaker(
     for (const l of turn.lines) {
       myMessagesWithMeta.push({ text: l, progress: turn.progress, sentDate: turn.sentDate });
     }
-
-    const recencyScore = computeRecencyScore(turn.progress, recencyMode);
-    const tierTag =
-      recencyMode === 'uniform'
-        ? turn.sentDate || ''
-        : [
-            turn.sentDate,
-            turn.progress >= 0.7 ? '최신' : turn.progress >= 0.35 ? '최근' : '과거',
-          ]
-            .filter(Boolean)
-            .join(' · ');
-    const tagPrefix = tierTag ? `[${tierTag}] ` : '';
-
-    const joinedMyReply = turn.lines.slice(0, 4).join(' / ').trim();
-    const prevTurn = i > 0 ? turns[i - 1] : null;
-    if (prevTurn && prevTurn.sender !== target) {
-      const incoming = prevTurn.lines.slice(-2).join(' ').trim();
-      const reply = turn.lines.slice(0, 3).join('\n').trim();
-      if (incoming.length >= 2 && reply.length >= 1 && reply.length <= 250) {
-        extractedPairsWithMeta.push({
-          id: `pair_imp_${i}_${Math.random().toString(36).slice(2, 6)}`,
-          incoming: incoming.slice(0, 200),
-          reply,
-          recencyScore,
-          ...(turn.sentDate ? { sentDate: turn.sentDate } : {}),
-          progress: turn.progress,
-        });
-      }
-      if (joinedMyReply.length >= 6 || incoming.length >= 10) {
-        richExcerptsWithMeta.push({
-          text: `${tagPrefix}[${prevTurn.sender}]: ${incoming.slice(0, 140)} → [${target}]: ${joinedMyReply.slice(0, 180)}`,
-          progress: turn.progress,
-        });
-      }
-    } else if (joinedMyReply.length >= 10) {
-      richExcerptsWithMeta.push({
-        text: `${tagPrefix}[${target}]: ${joinedMyReply.slice(0, 200)}`,
-        progress: turn.progress,
-      });
-    }
   }
 
   if (myMessagesWithMeta.length === 0) {
     return { samples: [], sampleWeights: [], pairs: [], excerpts: [], stats: null };
   }
+
+  // Group alternating speaker turns into organic multi-turn Conversation Chunks
+  const rawTurnChunks: SpeakerTurn[][] = [];
+  let activeTurns: SpeakerTurn[] = [];
+  let activeChars = 0;
+
+  for (const turn of turns) {
+    const turnLen = turn.lines.join(' ').length;
+    if (activeTurns.length === 0) {
+      activeTurns = [turn];
+      activeChars = turnLen;
+      continue;
+    }
+
+    const lastTurn = activeTurns[activeTurns.length - 1];
+    const gapMs =
+      lastTurn.endExactTs !== undefined && turn.startExactTs !== undefined
+        ? turn.startExactTs - lastTurn.endExactTs
+        : 0;
+    const dateChanged =
+      Boolean(lastTurn.sentDate && turn.sentDate && lastTurn.sentDate !== turn.sentDate) &&
+      gapMs > 10 * 60 * 1000;
+    const sessionExpired = gapMs > SESSION_GAP_MS || gapMs < -60_000;
+    // Start a fresh chunk at natural turn boundaries (~8 turns or ~720 chars, preferring to break before an incoming turn)
+    const sizeExceeded =
+      (activeTurns.length >= 8 || activeChars >= 720) && (!turn.isMe || activeTurns.length >= 10);
+
+    if (dateChanged || sessionExpired || sizeExceeded) {
+      rawTurnChunks.push(activeTurns);
+      activeTurns = [turn];
+      activeChars = turnLen;
+    } else {
+      activeTurns.push(turn);
+      activeChars += turnLen;
+    }
+  }
+  if (activeTurns.length > 0) {
+    rawTurnChunks.push(activeTurns);
+  }
+
+  interface BuiltChunk {
+    chunkId: string;
+    pairs: ToneConversationPair[];
+    excerpt: string;
+    progress: number;
+    dedupKey: string;
+  }
+
+  const builtChunks: BuiltChunk[] = [];
+  const standaloneExcerpts: Array<{ text: string; progress: number }> = [];
+  const chunkSeed = Math.random().toString(36).slice(2, 6);
+
+  rawTurnChunks.forEach((chunkTurns, cIdx) => {
+    const chunkId = `chunk_${chunkSeed}_${cIdx}`;
+    const lastTurn = chunkTurns[chunkTurns.length - 1];
+    const chunkProgress = lastTurn.progress;
+    const chunkSentDate =
+      [...chunkTurns].reverse().find((t) => t.sentDate)?.sentDate ?? undefined;
+    const chunkRecency = computeRecencyScore(chunkProgress, recencyMode);
+
+    // Count distinct non-target speakers inside this chunk to clarify multi-person group threads
+    const otherSenders = new Set(chunkTurns.filter((t) => !t.isMe).map((t) => t.sender));
+    const isMultiOther = otherSenders.size > 1;
+
+    // Bundle consecutive non-target turns (e.g. two friends talking before me) cleanly before each of my turns
+    const exchanges: Array<{
+      incoming: string;
+      reply: string;
+      turnProgress: number;
+      sentDate?: string;
+      recencyScore: number;
+    }> = [];
+
+    let pendingIncomingParts: string[] = [];
+    for (const turn of chunkTurns) {
+      if (!turn.isMe) {
+        const bundled = turn.lines.slice(-6).join(' / ').trim().slice(0, 240);
+        if (bundled) {
+          pendingIncomingParts.push(isMultiOther ? `[${turn.sender}] ${bundled}` : bundled);
+        }
+        continue;
+      }
+
+      const reply = turn.lines.slice(0, 5).join('\n').trim().slice(0, 380);
+      const replyCompact = reply.replace(/\s+/g, '');
+      const incoming = pendingIncomingParts.slice(-3).join(' / ').trim().slice(0, 320);
+      pendingIncomingParts = [];
+
+      if (incoming.length >= 2 && replyCompact.length >= 2) {
+        exchanges.push({
+          incoming,
+          reply,
+          turnProgress: turn.progress,
+          sentDate: turn.sentDate ?? chunkSentDate,
+          recencyScore: computeRecencyScore(turn.progress, recencyMode),
+        });
+      }
+    }
+
+    const tierTag =
+      recencyMode === 'uniform'
+        ? chunkSentDate || ''
+        : [
+            chunkSentDate,
+            chunkProgress >= 0.7 ? '최신' : chunkProgress >= 0.35 ? '최근' : '과거',
+          ]
+            .filter(Boolean)
+            .join(' · ');
+
+    if (exchanges.length === 0) {
+      // Pure monologue/standalone my turn inside chunk
+      const myOnly = chunkTurns
+        .filter((t) => t.isMe)
+        .map((t) => t.lines.slice(0, 4).join(' / ').trim())
+        .filter(Boolean)
+        .join(' / ');
+      if (myOnly.length >= 10) {
+        const prefix = tierTag ? `[${tierTag}] ` : '';
+        standaloneExcerpts.push({
+          text: `${prefix}[${target}]: ${myOnly.slice(0, 240)}`,
+          progress: chunkProgress,
+        });
+      }
+      return;
+    }
+
+    const pairsInChunk: ToneConversationPair[] = exchanges.map((ex, eIdx) => {
+      // Carry preceding turns inside this chunk so AI sees the organic multi-turn flow
+      const prevSlice = exchanges.slice(Math.max(0, eIdx - 3), eIdx);
+      const contextStr =
+        prevSlice.length > 0
+          ? prevSlice
+              .map(
+                (prevEx) =>
+                  `상대: ${prevEx.incoming}\n나: ${prevEx.reply.replace(/\n+/g, ' / ')}`
+              )
+              .join('\n')
+              .slice(-650)
+          : undefined;
+
+      return {
+        id: `pair_imp_${cIdx}_${eIdx}_${chunkSeed}`,
+        incoming: ex.incoming,
+        reply: ex.reply,
+        ...(contextStr ? { context: contextStr } : {}),
+        ...(exchanges.length >= 2 ? { chunkId } : {}),
+        recencyScore: ex.recencyScore,
+        ...(ex.sentDate ? { sentDate: ex.sentDate } : {}),
+      };
+    });
+
+    // Build holistic Conversation Chunk excerpt for AI Memory + Style extraction
+    let excerptText = '';
+    if (exchanges.length >= 2) {
+      const header = `[${tierTag ? `${tierTag} | ` : ''}${exchanges.length}턴 유기적 대화 청크]`;
+      const otherBundle = exchanges.map((ex) => ex.incoming).join(' / ').slice(0, 380);
+      const myBundle = exchanges
+        .map((ex) => ex.reply.replace(/\n+/g, ' '))
+        .join(' / ')
+        .slice(0, 380);
+      const turnThread = exchanges
+        .map(
+          (ex) => `상대: ${ex.incoming}\n나: ${ex.reply.replace(/\n+/g, ' / ')}`
+        )
+        .join('\n')
+        .slice(0, 720);
+      excerptText = `${header}\n상대 발화 묶음: ${otherBundle}\n내 발화 묶음: ${myBundle}\n${turnThread}`;
+    } else {
+      const only = exchanges[0];
+      const prefix = tierTag ? `[${tierTag}] ` : '';
+      excerptText = `${prefix}상대: ${only.incoming.slice(0, 180)} → [${target}]: ${only.reply
+        .replace(/\n+/g, ' / ')
+        .slice(0, 220)}`;
+    }
+
+    const dedupKey = exchanges.map((ex) => `${ex.incoming}::${ex.reply}`).join('||');
+    builtChunks.push({
+      chunkId,
+      pairs: pairsInChunk,
+      excerpt: excerptText.slice(0, 1150),
+      progress: chunkProgress,
+      dedupKey,
+    });
+  });
 
   const totalChars = myMessagesWithMeta.reduce((acc, m) => acc + m.text.length, 0);
   const recentMsgs = myMessagesWithMeta.filter((m) => m.progress >= 0.7);
@@ -543,34 +741,50 @@ function extractKakaoDataForSpeaker(
     computeRecencyScore(s.progress, recencyMode)
   );
 
-  // Deduplicate pairs keeping the latest occurrence when identical
-  const pairMap = new Map<string, ToneConversationPair & { progress: number }>();
-  for (const p of extractedPairsWithMeta) {
-    const key = `${p.incoming}::${p.reply}`;
-    const replyCompact = p.reply.replace(/\s+/g, '');
-    if (replyCompact.length < 2) continue;
-    pairMap.set(key, p);
+  // Deduplicate whole chunks keeping the latest occurrence
+  const chunkDedupMap = new Map<string, BuiltChunk>();
+  for (const ch of builtChunks) {
+    chunkDedupMap.set(ch.dedupKey, ch);
   }
-  const uniquePairs = Array.from(pairMap.values());
+  const uniqueChunks = Array.from(chunkDedupMap.values());
 
-  const sampledPairsMeta = sampleWithRecencyBias(uniquePairs, 800, recencyMode).sort(
+  // Sample whole chunks with recency bias, then unpack in newest-chunk-first order (keeping intra-chunk turn order!)
+  const sampledChunks = sampleWithRecencyBias(uniqueChunks, 500, recencyMode).sort(
     (a, b) => b.progress - a.progress
   );
-  const recentPickedCount = sampledPairsMeta.filter((p) => p.progress >= 0.7).length;
-  const recentSharePct =
-    sampledPairsMeta.length > 0
-      ? Math.round((recentPickedCount / sampledPairsMeta.length) * 100)
-      : 0;
 
-  const finalPairs: ToneConversationPair[] = sampledPairsMeta.map(
-    ({ progress: _p, ...rest }) => rest
-  );
-  const finalExcerpts = sampleWithRecencyBias(richExcerptsWithMeta, 200, recencyMode)
+  const finalPairs: ToneConversationPair[] = [];
+  let pickedRecentPairs = 0;
+  let pickedChunkCount = 0;
+  for (const ch of sampledChunks) {
+    if (finalPairs.length + ch.pairs.length > 800 && finalPairs.length > 0) {
+      continue;
+    }
+    pickedChunkCount++;
+    for (const p of ch.pairs) {
+      finalPairs.push(p);
+    }
+    if (ch.progress >= 0.7) {
+      pickedRecentPairs += ch.pairs.length;
+    }
+    if (finalPairs.length >= 800) break;
+  }
+
+  const recentSharePct =
+    finalPairs.length > 0 ? Math.round((pickedRecentPairs / finalPairs.length) * 100) : 0;
+
+  // Build holistic excerpts prioritizing multi-turn chunks
+  const allExcerptItems = [
+    ...uniqueChunks.map((ch) => ({ text: ch.excerpt, progress: ch.progress })),
+    ...standaloneExcerpts,
+  ];
+  const finalExcerpts = sampleWithRecencyBias(allExcerptItems, 140, recencyMode)
     .sort((a, b) => b.progress - a.progress)
     .map((e) => e.text);
 
   const stats: ExtractedKakaoStats = {
     totalMyMessages: myMessagesWithMeta.length,
+    chunkCount: pickedChunkCount,
     avgLength: Math.round((totalChars / myMessagesWithMeta.length) * 10) / 10,
     recentAvgLength,
     multiBubblePct: myTurnCount > 0 ? Math.round((multiBubbleTurns / myTurnCount) * 100) : 0,
@@ -734,6 +948,40 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
     }
     return undefined;
   }, [sampleWeights, sampleList.length]);
+
+  const groupedDisplayPairs = useMemo(() => {
+    type DisplayItem =
+      | { type: 'chunk'; key: string; chunkId: string; pairs: ToneConversationPair[] }
+      | { type: 'single'; key: string; pair: ToneConversationPair };
+
+    const items: DisplayItem[] = [];
+    const chunkIndexMap = new Map<string, number>();
+
+    for (const pair of conversationPairs) {
+      const cid = pair.chunkId?.trim();
+      if (cid) {
+        const existingIdx = chunkIndexMap.get(cid);
+        if (existingIdx !== undefined) {
+          const item = items[existingIdx];
+          if (item.type === 'chunk') {
+            item.pairs.push(pair);
+            continue;
+          }
+        }
+        chunkIndexMap.set(cid, items.length);
+        items.push({ type: 'chunk', key: `chunk_${cid}`, chunkId: cid, pairs: [pair] });
+      } else {
+        items.push({ type: 'single', key: pair.id, pair });
+      }
+    }
+
+    return items.map((it) => {
+      if (it.type === 'chunk' && it.pairs.length === 1) {
+        return { type: 'single' as const, key: it.pairs[0].id, pair: it.pairs[0] };
+      }
+      return it;
+    });
+  }, [conversationPairs]);
 
   const handleAnalyze = async () => {
     if (sampleList.length < 2 && conversationPairs.length < 2) {
@@ -1008,7 +1256,7 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
     setSampleWeights(mergedEntries.map(([, w]) => w));
 
     setConversationPairs((prev) => {
-      // Keep user-edited/manual pairs intact, update/merge imported pairs sorted by recency (newest first)
+      // Keep user-edited/manual pairs intact, merge imported chunks preserving chronological order inside each chunk
       const preservedManual = prev.filter(
         (p) => p.note === '교정 학습' || p.note === '승인 수정 학습' || p.id.startsWith('pair_manual_')
       );
@@ -1026,13 +1274,31 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
           map.set(key, p);
         }
       }
-      return Array.from(map.values())
+      const combined = Array.from(map.values());
+      const chunkMaxScore = new Map<string, number>();
+      combined.forEach((p, idx) => {
+        const gid = p.chunkId?.trim() || `single_${idx}`;
+        const cur = chunkMaxScore.get(gid) ?? 0;
+        const sc = p.recencyScore ?? 0.5;
+        if (sc > cur) chunkMaxScore.set(gid, sc);
+      });
+
+      return combined
+        .map((p, idx) => ({
+          p,
+          idx,
+          pin:
+            p.note === '교정 학습' || p.note === '승인 수정 학습' || p.id.startsWith('pair_manual_')
+              ? 1
+              : 0,
+          groupScore: chunkMaxScore.get(p.chunkId?.trim() || `single_${idx}`) ?? 0.5,
+        }))
         .sort((a, b) => {
-          const aPin = a.note === '교정 학습' || a.note === '승인 수정 학습' || a.id.startsWith('pair_manual_') ? 1 : 0;
-          const bPin = b.note === '교정 학습' || b.note === '승인 수정 학습' || b.id.startsWith('pair_manual_') ? 1 : 0;
-          if (aPin !== bPin) return bPin - aPin;
-          return (b.recencyScore ?? 0.5) - (a.recencyScore ?? 0.5);
+          if (a.pin !== b.pin) return b.pin - a.pin;
+          if (b.groupScore !== a.groupScore) return b.groupScore - a.groupScore;
+          return a.idx - b.idx;
         })
+        .map((x) => x.p)
         .slice(0, 1000);
     });
 
@@ -1048,7 +1314,7 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
           ? `최신 가중 (${stats?.recentSharePct ?? 0}% 최신 구간)`
           : '전체 균등';
     setImportStatus(
-      `[${recencyLabel}] 내 문장 ${samples.length}개와 대화 쌍 ${pairs.length}개를 추출했습니다${botNote}.`
+      `[${recencyLabel}] ${stats?.chunkCount ?? 0}개 유기적 대화 청크(대화쌍 ${pairs.length}턴)와 내 문장 ${samples.length}개를 추출했습니다${botNote}.`
     );
 
     if (includeMemoryWithAi && excerpts.length >= 3) {
@@ -1913,9 +2179,9 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
                   )}
                   <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                     <div className="rounded-lg border border-slate-200 bg-white px-2.5 py-2">
-                      <div className="text-[10px] text-slate-500">추출 메시지</div>
+                      <div className="text-[10px] text-slate-500">추출 메시지 / 청크</div>
                       <div className="font-mono text-xs font-bold text-slate-900 tabular-nums">
-                        {extractedStats.totalMyMessages.toLocaleString()}건
+                        {extractedStats.totalMyMessages.toLocaleString()}건 · {extractedStats.chunkCount}청크
                       </div>
                     </div>
                     <div className="rounded-lg border border-slate-200 bg-white px-2.5 py-2">
@@ -2030,8 +2296,86 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
             </div>
 
             {conversationPairs.length > 0 && (
-              <ul className="max-h-56 space-y-2 overflow-y-auto pr-1">
-                {conversationPairs.map((pair) => {
+              <ul className="max-h-64 space-y-2.5 overflow-y-auto pr-1">
+                {groupedDisplayPairs.map((item) => {
+                  if (item.type === 'chunk') {
+                    const newestScore = Math.max(
+                      ...item.pairs.map((p) => p.recencyScore ?? 0.5)
+                    );
+                    const chunkDate = item.pairs.find((p) => p.sentDate)?.sentDate;
+                    const chunkBadge = chunkDate
+                      ? `${chunkDate}${newestScore >= 0.7 ? ' · 최신' : ''}`
+                      : newestScore >= 0.7
+                        ? '최신 대화'
+                        : null;
+
+                    return (
+                      <li
+                        key={item.key}
+                        className="rounded-lg border border-slate-300/80 bg-white px-3 py-2.5 text-xs space-y-2"
+                      >
+                        <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-1.5">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="font-semibold text-slate-800">
+                              대화 청크 · {item.pairs.length}턴 유기적 흐름
+                            </span>
+                            {chunkBadge && (
+                              <span className="font-mono text-[10px] text-slate-400">
+                                {chunkBadge}
+                              </span>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setConversationPairs((prev) =>
+                                prev.filter((p) => p.chunkId !== item.chunkId)
+                              )
+                            }
+                            title="이 대화 청크 전체 삭제"
+                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-slate-400 hover:bg-red-50 hover:text-red-600 shrink-0"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            <span>청크 삭제</span>
+                          </button>
+                        </div>
+
+                        <div className="space-y-1.5">
+                          {item.pairs.map((turn) => (
+                            <div
+                              key={turn.id}
+                              className="group flex items-start justify-between gap-2 rounded-md bg-slate-50/70 px-2.5 py-1.5"
+                            >
+                              <div className="min-w-0 flex-1 space-y-0.5">
+                                <div className="text-slate-600">
+                                  <span className="font-semibold text-slate-700">상대:</span>{' '}
+                                  {turn.incoming}
+                                </div>
+                                <div className="text-slate-900 whitespace-pre-wrap">
+                                  <span className="font-semibold text-amber-700">나:</span>{' '}
+                                  {turn.reply.replace(/\n+/g, ' / ')}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setConversationPairs((prev) =>
+                                    prev.filter((p) => p.id !== turn.id)
+                                  )
+                                }
+                                title="이 턴만 삭제"
+                                className="rounded p-1 text-slate-300 opacity-60 hover:opacity-100 hover:bg-red-50 hover:text-red-600 shrink-0"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      </li>
+                    );
+                  }
+
+                  const pair = item.pair;
                   const weightLabel =
                     pair.note === '교정 학습' || pair.note === '승인 수정 학습'
                       ? `${pair.note} · 최우선`
@@ -2283,6 +2627,16 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
                   <div className="text-[11px] font-semibold text-slate-500">어휘 분위기</div>
                   <div className="mt-1 text-xs text-slate-800">{traits.vocabularyTone}</div>
                 </div>
+                {traits.conversationFrame && (
+                  <div className="rounded-lg border border-amber-200 bg-amber-50/50 p-3 sm:col-span-2">
+                    <div className="text-[11px] font-semibold text-amber-800">
+                      대화 전개 · 티키타카 틀 (청크 분석)
+                    </div>
+                    <div className="mt-1 text-xs leading-relaxed text-slate-800">
+                      {traits.conversationFrame}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 

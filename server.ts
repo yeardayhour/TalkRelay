@@ -1778,6 +1778,8 @@ async function startServer() {
       .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
       .map((item, idx) => {
         const rejected = sanitizeString(item.rejectedReply, 500);
+        const context = sanitizeString(item.context, 900);
+        const chunkId = sanitizeString(item.chunkId, 64);
         const rawRecency =
           typeof item.recencyScore === 'number' && Number.isFinite(item.recencyScore)
             ? Math.max(0.05, Math.min(1, Number(item.recencyScore.toFixed(3))))
@@ -1788,6 +1790,8 @@ async function startServer() {
           id: sanitizeString(item.id, 64) || `pair_${Date.now()}_${idx}`,
           incoming: sanitizeString(item.incoming, 500),
           reply: sanitizeString(item.reply, 500),
+          ...(context ? { context } : {}),
+          ...(chunkId ? { chunkId } : {}),
           ...(rejected ? { rejectedReply: rejected } : {}),
           note: sanitizeString(item.note, 120) || undefined,
           ...(rawRecency !== undefined ? { recencyScore: rawRecency } : {}),
@@ -2149,9 +2153,9 @@ async function startServer() {
       req.body?.scopeMode === 'room_only' ? 'room_only' : 'split_relationship';
     const excerpts = Array.isArray(req.body?.excerpts)
       ? (req.body.excerpts as unknown[])
-          .map((e) => sanitizeString(e, 450))
+          .map((e) => sanitizeString(e, 1200))
           .filter(Boolean)
-          .slice(0, 240)
+          .slice(0, 160)
       : [];
 
     if (!speakerName || excerpts.length < 3) {

@@ -506,7 +506,12 @@ export async function warmMemoryEmbeddings(memories: PersonaMemory[]): Promise<v
 }
 
 function formatPairForEmbedding(pair: ToneConversationPair): string {
-  return `상대: ${pair.incoming.replace(/\s+/g, ' ').trim()}`;
+  const inc = pair.incoming.replace(/\s+/g, ' ').trim();
+  if (pair.context?.trim()) {
+    const ctx = pair.context.replace(/\s+/g, ' ').trim().slice(-240);
+    return `직전 흐름: ${ctx} | 상대: ${inc}`;
+  }
+  return `상대: ${inc}`;
 }
 
 function formatMemoryForEmbedding(memory: PersonaMemory): string {
@@ -2520,12 +2525,16 @@ async function runTwoStageStyleReplyPipeline(params: {
 
   const fewShotBlock =
     pairSelection.selected.length > 0
-      ? `[상황별 내 실제 답장 레퍼런스 (${pairSelection.selected.length}쌍) — 말의 길이, 종결어미, 반응 온도만 본떠 새 문장을 만드세요]\n` +
+      ? `[상황별 내 실제 답장 레퍼런스 (${pairSelection.selected.length}쌍) — 말의 길이, 종결어미, 앞뒤 맥락 연결 방식과 반응 온도만 본떠 새 문장을 만드세요]\n` +
         pairSelection.selected
-          .map(
-            (p, idx) =>
-              `예시 ${idx + 1})\n상대: ${p.incoming.replace(/\n+/g, ' ')}\n나: ${p.reply.replace(/\n+/g, ' / ')}`
-          )
+          .map((p, idx) => {
+            const incomingLine = `상대: ${p.incoming.replace(/\n+/g, ' / ')}`;
+            const replyLine = `나: ${p.reply.replace(/\n+/g, ' / ')}`;
+            if (p.context?.trim()) {
+              return `예시 ${idx + 1}) [이전 대화 흐름]\n${p.context.trim()}\n[이어진 티키타카]\n${incomingLine}\n${replyLine}`;
+            }
+            return `예시 ${idx + 1})\n${incomingLine}\n${replyLine}`;
+          })
           .join('\n\n')
       : '';
 
@@ -2770,6 +2779,102 @@ export async function generateKakaoReply(params: {
   });
 }
 
+interface ConversationChunkGroup {
+  key: string;
+  turns: ToneConversationPair[];
+  recencyScore: number;
+  sentDate?: string;
+}
+
+function groupPairsIntoConversationChunks(
+  pairs: ToneConversationPair[],
+  useRecency: boolean
+): ConversationChunkGroup[] {
+  const chunksMap = new Map<string, ConversationChunkGroup>();
+  const orderedKeys: string[] = [];
+
+  pairs.forEach((p, idx) => {
+    const key = p.chunkId?.trim() ? `chunk:${p.chunkId.trim()}` : `single:${p.id || idx}`;
+    let group = chunksMap.get(key);
+    const score = typeof p.recencyScore === 'number' ? p.recencyScore : 0.5;
+    if (!group) {
+      group = {
+        key,
+        turns: [],
+        recencyScore: score,
+        sentDate: p.sentDate,
+      };
+      chunksMap.set(key, group);
+      orderedKeys.push(key);
+    }
+    group.turns.push(p);
+    if (score > group.recencyScore) group.recencyScore = score;
+    if (p.sentDate) group.sentDate = p.sentDate;
+  });
+
+  const chunks = orderedKeys.map((k) => chunksMap.get(k)!);
+  if (useRecency) {
+    chunks.sort((a, b) => b.recencyScore - a.recencyScore);
+  }
+  return chunks;
+}
+
+function formatRecencyBadge(score: number | undefined, sentDate?: string, useRecency = true): string {
+  if (!useRecency && !sentDate) return '';
+  const tier =
+    useRecency && typeof score === 'number'
+      ? score >= 0.72
+        ? '최신'
+        : score >= 0.42
+          ? '최근'
+          : '과거'
+      : '';
+  const parts = [sentDate, tier].filter(Boolean);
+  return parts.length > 0 ? parts.join(' · ') : '';
+}
+
+function formatConversationChunkForAnalysis(
+  chunk: ConversationChunkGroup,
+  idx: number,
+  useRecency: boolean
+): string {
+  const badge = formatRecencyBadge(chunk.recencyScore, chunk.sentDate, useRecency);
+  const badgeSuffix = badge ? ` (${badge})` : '';
+
+  if (chunk.turns.length >= 2) {
+    const otherBundle = chunk.turns
+      .map((t) => t.incoming.replace(/\s+/g, ' ').trim())
+      .join(' / ');
+    const myBundle = chunk.turns
+      .map((t) => t.reply.replace(/\n+/g, ' ').replace(/\s+/g, ' ').trim())
+      .join(' / ');
+    const flowLines = chunk.turns
+      .map(
+        (t) =>
+          `상대: ${t.incoming.replace(/\n+/g, ' / ')}\n나: ${t.reply.replace(/\n+/g, ' / ')}`
+      )
+      .join('\n');
+    return [
+      `[대화 청크 ${idx + 1} · ${chunk.turns.length}턴 유기적 흐름${badgeSuffix}]`,
+      `- 상대 발화 묶음: ${otherBundle.slice(0, 420)}`,
+      `- 내 발화 묶음: ${myBundle.slice(0, 420)}`,
+      flowLines,
+    ].join('\n');
+  }
+
+  const single = chunk.turns[0];
+  const prefix = badge ? `[${badge}] ` : '';
+  if (single.context?.trim()) {
+    return [
+      `[대화 청크 ${idx + 1}${badgeSuffix}]`,
+      `[앞선 맥락]\n${single.context.trim()}`,
+      `상대: ${single.incoming.replace(/\n+/g, ' / ')}`,
+      `나: ${single.reply.replace(/\n+/g, ' / ')}`,
+    ].join('\n');
+  }
+  return `${idx + 1}. ${prefix}상대: "${single.incoming}" → 나: "${single.reply.replace(/\n+/g, ' / ')}"`;
+}
+
 export async function analyzeToneSamples(params: {
   name: string;
   sampleMessages: string[];
@@ -2784,6 +2889,7 @@ export async function analyzeToneSamples(params: {
     punctuationHabit: string;
     sentenceLength: string;
     vocabularyTone: string;
+    conversationFrame: string;
   };
   modelUsed: string;
 }> {
@@ -2793,7 +2899,7 @@ export async function analyzeToneSamples(params: {
   const allSamples = params.sampleMessages.map((s) => s.trim()).filter(Boolean);
   const allPairs = params.conversationPairs ?? [];
 
-  // Sort samples & pairs by recency weight when weighting is enabled so Gemini focuses on newest speech
+  // Sort samples & conversation chunks by recency weight when weighting is enabled
   const indexedSamples = allSamples.map((s, idx) => ({
     text: s,
     weight: useRecency && params.sampleWeights?.[idx] !== undefined ? params.sampleWeights[idx] : 0.5,
@@ -2801,14 +2907,11 @@ export async function analyzeToneSamples(params: {
   if (useRecency) {
     indexedSamples.sort((a, b) => b.weight - a.weight);
   }
-  const samples = indexedSamples.slice(0, 80);
+  const samples = indexedSamples.slice(0, 70);
 
-  const sortedPairs = useRecency
-    ? [...allPairs].sort((a, b) => (b.recencyScore ?? 0.5) - (a.recencyScore ?? 0.5))
-    : allPairs;
-  const pairs = sortedPairs.slice(0, 45);
+  const chunks = groupPairsIntoConversationChunks(allPairs, useRecency).slice(0, 26);
 
-  if (samples.length < 2 && pairs.length < 2) {
+  if (samples.length < 2 && allPairs.length < 2) {
     const err = new Error(
       '말투를 정확히 분석하려면 최소 2개 이상의 본인 문장이나 대화 쌍을 입력해 주세요.'
     ) as Error & { statusCode?: number };
@@ -2819,45 +2922,34 @@ export async function analyzeToneSamples(params: {
   const dna = computeStyleDna(allSamples, allPairs, params.sampleWeights, recencyMode);
   const dnaText = formatStyleDnaBlock(dna);
 
-  const formatRecencyTag = (score: number | undefined, sentDate?: string) => {
-    if (!useRecency && !sentDate) return '';
-    const tier =
-      typeof score === 'number'
-        ? score >= 0.72
-          ? '최신'
-          : score >= 0.42
-            ? '최근'
-            : '과거'
-        : '';
-    const parts = [sentDate, tier].filter(Boolean);
-    return parts.length > 0 ? `[${parts.join(' · ')}] ` : '';
+  const formatSampleTag = (score: number | undefined) => {
+    const badge = formatRecencyBadge(score, undefined, useRecency);
+    return badge ? `[${badge}] ` : '';
   };
 
   const prompt = [
     `말투 프로필 이름: ${params.name}`,
     params.userNotes?.trim() ? `사용자 본인 설명: ${params.userNotes.trim()}` : '',
     dnaText,
-    pairs.length > 0
-      ? `[실제 대화 맥락별 답장 예시 (${pairs.length}쌍${useRecency ? ' — 최신 가중 정렬' : ''})]\n` +
-        pairs
-          .map(
-            (p, i) =>
-              `${i + 1}. ${formatRecencyTag(p.recencyScore, p.sentDate)}상대: "${p.incoming}" → 나: "${p.reply.replace(/\n+/g, ' / ')}"`
-          )
-          .join('\n')
+    chunks.length > 0
+      ? `[유기적 대화 청크별 맥락·발화 묶음 (${chunks.length}개 청크${useRecency ? ' — 최신순' : ''})]\n` +
+        chunks
+          .map((chunk, idx) => formatConversationChunkForAnalysis(chunk, idx, useRecency))
+          .join('\n\n')
       : '',
     samples.length > 0
-      ? `[사용자가 실제로 보낸 카카오톡 문장 샘플 (${samples.length}개${useRecency ? ' — 최신순' : ''})]\n` +
+      ? `[사용자가 실제로 보낸 단독 문장 샘플 (${samples.length}개${useRecency ? ' — 최신순' : ''})]\n` +
         samples
-          .map((item, i) => `${i + 1}. ${formatRecencyTag(item.weight)}${item.text}`)
+          .map((item, i) => `${i + 1}. ${formatSampleTag(item.weight)}${item.text}`)
           .join('\n')
       : '',
     '',
-    '위 실측 통계와 실제 발화를 분석해 AI가 챗봇 냄새 없이 이 사람의 카톡 리듬과 어미를 재현할 수 있는 특징과 모방 핵심 요약을 작성해 주세요. ' +
+    '위 실측 통계와 [대화 청크]·실제 발화를 분석해 AI가 챗봇 냄새 없이 이 사람의 카톡 리듬, 어미, 그리고 대화의 유기적 틀을 재현할 수 있는 특징과 모방 핵심 요약을 작성해 주세요.\n' +
+      '- 단편 문장 하나만 떼어 보지 말고, 각 [대화 청크] 안에서 상대 발화 묶음과 내 발화 묶음이 여러 턴에 걸쳐 어떻게 이어지는지(앞선 말을 이어받아 토스를 넘기거나 한 줄씩 나누어 받아치는 티키타카 틀)를 통째로 인지해 분석하세요.\n' +
       (useRecency
-        ? '특히 [최신]/[최근] 태그가 붙은 최근 대화일수록 현재 실제 말투에 가까우므로, 과거와 최근 말투에 차이가 있다면 최신 대화의 종결어미·문장 길이·기호·어휘 습관을 최우선으로 반영하세요. '
+        ? '- 특히 [최신]/[최근] 태그가 붙은 최근 대화 청크일수록 현재 실제 말투에 가까우므로, 과거와 최근 말투에 차이가 있다면 최신 대화의 종결어미·문장 길이·기호·전개 습관을 최우선으로 반영하세요.\n'
         : '') +
-      '구어체 맞춤법 완화나 급한 타자 오타(예: 햇어, 받침 흘림 등) 습관이 실제 발화에 보이면 그대로 특징에 포함하고, 특정 욕설이나 "ㄱ-" 같은 기호를 매번 반복하라고 지시하지 마세요.',
+      '- 구어체 맞춤법 완화나 급한 타자 오타(예: 햇어, 받침 흘림 등) 습관이 실제 발화에 보이면 그대로 특징에 포함하고, 특정 욕설이나 "ㄱ-" 같은 기호를 매번 반복하라고 지시하지 마세요.',
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -2865,9 +2957,9 @@ export async function analyzeToneSamples(params: {
   const { text: rawJsonText, modelUsed } = await runInteractionWithFallback(ai, {
     input: prompt,
     primaryTimeoutMs: 14000,
-    fallbackTimeoutMs: 15000,
+    fallbackTimeoutMs: 16000,
     systemInstruction:
-      '당신은 한국어 메신저 말투(종결어미, 구어체 리듬, 문장 길이, 띄어쓰기, 감정 온도)를 실측 데이터 기반으로 정밀 요약하는 언어 분석가입니다.',
+      '당신은 한국어 메신저 말투(종결어미, 구어체 리듬, 문장 길이, 띄어쓰기, 감정 온도)와 멀티턴 대화 청크의 티키타카 전개 틀을 실측 데이터 기반으로 정밀 요약하는 언어 분석가입니다.',
     schema: {
       type: 'object',
       properties: {
@@ -2887,10 +2979,15 @@ export async function analyzeToneSamples(params: {
           type: 'string',
           description: '어휘 분위기, 추임새, 띄어쓰기/표기 습관',
         },
+        conversationFrame: {
+          type: 'string',
+          description:
+            '멀티턴 대화 청크에서 드러나는 대화 전개 틀 (상대 발화를 묶어 앞선 맥락과 어떻게 연결해 받아치는지, 동의·부가·전환·되묻기 티키타카 패턴)',
+        },
         styleSummary: {
           type: 'string',
           description:
-            '답장 생성 시 참고할 4~6문장의 균형 잡힌 말투 요약 (AI식 과잉 친절 금지 및 과적합 방지 포함)',
+            '답장 생성 시 참고할 4~6문장의 균형 잡힌 말투 및 대화 전개 요약 (AI식 과잉 친절 금지 및 과적합 방지 포함)',
         },
       },
       required: [
@@ -2898,6 +2995,7 @@ export async function analyzeToneSamples(params: {
         'punctuationHabit',
         'sentenceLength',
         'vocabularyTone',
+        'conversationFrame',
         'styleSummary',
       ],
     },
@@ -2908,6 +3006,7 @@ export async function analyzeToneSamples(params: {
     punctuationHabit?: string;
     sentenceLength?: string;
     vocabularyTone?: string;
+    conversationFrame?: string;
     styleSummary?: string;
   };
 
@@ -2926,6 +3025,7 @@ export async function analyzeToneSamples(params: {
       punctuationHabit: (parsed.punctuationHabit ?? '').trim(),
       sentenceLength: (parsed.sentenceLength ?? '').trim(),
       vocabularyTone: (parsed.vocabularyTone ?? '').trim(),
+      conversationFrame: (parsed.conversationFrame ?? '').trim(),
     },
     modelUsed,
   };
@@ -2972,6 +3072,8 @@ export async function refineToneProfile(params: {
         ? '가끔 자연스러운 모바일 손가락 오타/구어체 약식 표기 허용'
         : '급하게 친 듯한 한글 손가락 오타·받침 흘림(예: 햇어, 답볂랫어요) 적극 허용';
 
+  const refineChunks = groupPairsIntoConversationChunks(params.conversationPairs, true).slice(0, 10);
+
   const prompt = [
     `프로필 이름: ${params.name}`,
     formatStyleDnaBlock(dna),
@@ -2979,11 +3081,10 @@ export async function refineToneProfile(params: {
     params.sampleMessages.length > 0
       ? `[기존 문장 샘플]\n${params.sampleMessages.slice(0, 20).join('\n')}`
       : '',
-    params.conversationPairs.length > 0
-      ? `[기존 대화 쌍]\n${params.conversationPairs
-          .slice(0, 14)
-          .map((p) => `- ${p.incoming} -> ${p.reply.replace(/\n+/g, ' / ')}`)
-          .join('\n')}`
+    refineChunks.length > 0
+      ? `[기존 대화 청크/쌍]\n${refineChunks
+          .map((chunk, idx) => formatConversationChunkForAnalysis(chunk, idx, true))
+          .join('\n\n')}`
       : '',
     `[목표 튜닝 설정]
 - 욕설 수준: ${profanityDesc}
@@ -3151,7 +3252,7 @@ export async function extractSelfMemoryFromKakao(params: {
 }> {
   const ai = getAiClient();
   const useRecency = (params.recencyMode ?? 'balanced') !== 'uniform';
-  const excerpts = params.excerpts.map((e) => e.trim()).filter(Boolean).slice(0, 240);
+  const excerpts = params.excerpts.map((e) => e.trim()).filter(Boolean).slice(0, 140);
   if (excerpts.length < 3) {
     const err = new Error('분석할 카톡 대화 발췌가 너무 적습니다.') as Error & {
       statusCode?: number;
@@ -3172,20 +3273,20 @@ export async function extractSelfMemoryFromKakao(params: {
     `분석 대상 화자(나): "${params.speakerName}"`,
     params.styleHint ? `[통계 참고]\n${params.styleHint}` : '',
     existingSummary,
-    `[실제 카카오톡 대화 발췌 (${excerpts.length}개 구간${useRecency ? ' — 최신 대화 중심 가중 선별' : ''})]\n${excerpts.join('\n')}`,
+    `[실제 카카오톡 대화 청크 (${excerpts.length}개 청크${useRecency ? ' — 최신 대화 중심 가중 선별' : ''})]\n${excerpts.join('\n\n')}`,
     '',
-    '위 실제 대화 기록만 근거로 다음 3가지를 추출하세요:\n' +
+    '위 각 대화 청크는 같은 시간대에 주고받은 [상대 발화 묶음]과 [내 발화 묶음] 및 전체 티키타카 순서를 통째로 묶어 둔 것입니다. 단편 한 줄만 보지 말고 청크 전체 맥락으로 대화의 틀과 화제를 이해한 뒤 다음 3가지를 추출하세요:\n' +
       '1) memories: 화자("' +
       params.speakerName +
       '") 본인에 대한 장기 기억 10~18건 (기본정보·거주지·생일/복무, 주 게임·포지션·캐릭터·서버, 스포츠 응원팀/투자/개발 관심사, 방 친구들의 이름과 별명/관계, 음식/음악 취향, 최근 겪은 주요 사건·근황). 대화에 없는 내용은 절대 추측하지 마세요.' +
       (useRecency
         ? ' 과거 대화와 [최신] 대화의 사실/근황이 다를 경우 반드시 [최신] 대화의 현재 상태·취향·근황을 우선 반영하세요.'
         : '') +
-      '\n2) styleSummary: 이 사람의 실제 카톡 말투(어미, 호흡, 띄어쓰기/오타 습관, 추임새, 기호 비율)를 균형 있게 모방하는 5~7문장 프롬프트 지침 (특정 욕설이나 "ㄱ-"을 매번 반복하지 않도록 실제 사용 빈도 반영).' +
+      '\n2) styleSummary: 이 사람의 실제 카톡 말투(어미, 호흡, 띄어쓰기/오타 습관, 추임새, 기호 비율)뿐 아니라 앞선 대화 맥락을 이어받아 티키타카를 주고받는 대화 전개 습관까지 균형 있게 모방하는 5~7문장 프롬프트 지침 (특정 욕설이나 "ㄱ-"을 매번 반복하지 않도록 실제 사용 빈도 반영).' +
       (useRecency
         ? ' 특히 [최신] 구간의 현재 말투와 리듬을 가장 높은 비중으로 반영하세요.'
         : '') +
-      '\n3) curatedPairs: 위 로그 기반의 자연스러운 [상대 말 -> 내 답장] Few-Shot 예시 12~16쌍 (단조로운 욕설/반복 답장 제외, 질문·잡담·게임·근황·반응 골고루 포함, 최신 대화 위주).',
+      '\n3) curatedPairs: 위 청크 기반의 자연스러운 [상대 말 -> 내 답장] Few-Shot 예시 12~16쌍 (단조로운 욕설/반복 답장 제외, 질문·잡담·게임·근황·반응 골고루 포함, 최신 대화 위주).',
   ]
     .filter(Boolean)
     .join('\n\n');

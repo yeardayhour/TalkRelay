@@ -29,6 +29,8 @@ export interface ToneConversationPair {
   id: string;
   incoming: string;
   reply: string;
+  context?: string;
+  chunkId?: string;
   rejectedReply?: string;
   note?: string;
   recencyScore?: number;
