@@ -13,6 +13,7 @@ import {
   type PersonaMemory,
   type QueueItem,
   type QueueStatus,
+  type RecencyWeightMode,
   type ReplyMode,
   type Room,
   type RoomType,
@@ -208,6 +209,8 @@ ensureColumn('bridge_settings', 'ignore_media_only_notifications', 'INTEGER NOT 
 ensureColumn('bridge_settings', 'burst_debounce_ms', 'INTEGER NOT NULL DEFAULT 3200');
 ensureColumn('tone_profiles', 'conversation_pairs_json', "TEXT NOT NULL DEFAULT '[]'");
 ensureColumn('tone_profiles', 'tone_settings_json', "TEXT NOT NULL DEFAULT '{}'");
+ensureColumn('tone_profiles', 'sample_weights_json', "TEXT NOT NULL DEFAULT '[]'");
+ensureColumn('tone_profiles', 'recency_mode', "TEXT NOT NULL DEFAULT 'balanced'");
 
 function nowIso(offsetMs = 0): string {
   return new Date(Date.now() + offsetMs).toISOString();
@@ -548,6 +551,8 @@ interface ToneProfileRow {
   name: string;
   description: string;
   sample_messages_json: string;
+  sample_weights_json?: string;
+  recency_mode?: string;
   conversation_pairs_json?: string;
   style_summary: string;
   tone_settings_json?: string;
@@ -609,16 +614,50 @@ function parseConversationPairs(raw: string | null | undefined): ToneConversatio
           x.incoming.trim().length > 0 &&
           x.reply.trim().length > 0
       )
-      .map((x, idx) => ({
-        id: typeof x.id === 'string' && x.id.trim() ? x.id : `pair_${idx}_${crypto.randomUUID().slice(0, 6)}`,
-        incoming: x.incoming.trim(),
-        reply: x.reply.trim(),
-        rejectedReply:
-          typeof x.rejectedReply === 'string' && x.rejectedReply.trim()
-            ? x.rejectedReply.trim()
-            : undefined,
-        note: typeof x.note === 'string' ? x.note.trim() : undefined,
-      }));
+      .map((x, idx) => {
+        const recency =
+          typeof x.recencyScore === 'number' && Number.isFinite(x.recencyScore)
+            ? Math.max(0.05, Math.min(1, Number(x.recencyScore.toFixed(3))))
+            : undefined;
+        const sentDate =
+          typeof x.sentDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(x.sentDate.trim())
+            ? x.sentDate.trim()
+            : undefined;
+        return {
+          id: typeof x.id === 'string' && x.id.trim() ? x.id : `pair_${idx}_${crypto.randomUUID().slice(0, 6)}`,
+          incoming: x.incoming.trim(),
+          reply: x.reply.trim(),
+          rejectedReply:
+            typeof x.rejectedReply === 'string' && x.rejectedReply.trim()
+              ? x.rejectedReply.trim()
+              : undefined,
+          note: typeof x.note === 'string' ? x.note.trim() : undefined,
+          ...(recency !== undefined ? { recencyScore: recency } : {}),
+          ...(sentDate ? { sentDate } : {}),
+        };
+      });
+  } catch {
+    return [];
+  }
+}
+
+function parseRecencyMode(raw: string | null | undefined): RecencyWeightMode {
+  if (raw === 'recent_focus' || raw === 'uniform') return raw;
+  return 'balanced';
+}
+
+function parseSampleWeights(raw: string | null | undefined, expectedLen: number): number[] {
+  if (!raw || expectedLen <= 0) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed) || parsed.length === 0) return [];
+    return parsed
+      .slice(0, expectedLen)
+      .map((v) =>
+        typeof v === 'number' && Number.isFinite(v)
+          ? Math.max(0.05, Math.min(1, Number(v.toFixed(3))))
+          : 1
+      );
   } catch {
     return [];
   }
@@ -634,11 +673,14 @@ function mapToneProfile(row: ToneProfileRow): ToneProfile {
   } catch {
     sampleMessages = [];
   }
+  const sampleWeights = parseSampleWeights(row.sample_weights_json, sampleMessages.length);
   return {
     id: row.id,
     name: row.name,
     description: row.description,
     sampleMessages,
+    ...(sampleWeights.length > 0 ? { sampleWeights } : {}),
+    recencyMode: parseRecencyMode(row.recency_mode),
     conversationPairs: parseConversationPairs(row.conversation_pairs_json),
     styleSummary: row.style_summary,
     settings: parseToneSettings(row.tone_settings_json),
@@ -1657,6 +1699,8 @@ export function createToneProfile(input: {
   name: string;
   description: string;
   sampleMessages: string[];
+  sampleWeights?: number[];
+  recencyMode?: RecencyWeightMode;
   conversationPairs?: ToneConversationPair[];
   styleSummary: string;
   settings?: ToneSettings;
@@ -1671,15 +1715,19 @@ export function createToneProfile(input: {
   }
   const settings = input.settings ?? { ...DEFAULT_TONE_SETTINGS };
   const conversationPairs = input.conversationPairs ?? [];
+  const sampleWeights = input.sampleWeights ?? [];
+  const recencyMode = parseRecencyMode(input.recencyMode);
   db.prepare(
     `INSERT INTO tone_profiles (
-      id, name, description, sample_messages_json, conversation_pairs_json, style_summary, tone_settings_json, is_default, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      id, name, description, sample_messages_json, sample_weights_json, recency_mode, conversation_pairs_json, style_summary, tone_settings_json, is_default, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     id,
     input.name,
     input.description,
     JSON.stringify(input.sampleMessages),
+    JSON.stringify(sampleWeights),
+    recencyMode,
     JSON.stringify(conversationPairs),
     input.styleSummary,
     JSON.stringify(settings),
@@ -1696,6 +1744,8 @@ export function updateToneProfile(
     name: string;
     description: string;
     sampleMessages: string[];
+    sampleWeights: number[];
+    recencyMode: RecencyWeightMode;
     conversationPairs: ToneConversationPair[];
     styleSummary: string;
     settings: ToneSettings;
@@ -1713,14 +1763,23 @@ export function updateToneProfile(
     db.prepare('UPDATE bridge_settings SET default_tone_profile_id = NULL WHERE id = ? AND default_tone_profile_id = ?').run('default', id);
   }
 
+  const nextWeights =
+    patch.sampleWeights !== undefined ? patch.sampleWeights : (existing.sampleWeights ?? []);
+  const nextRecencyMode =
+    patch.recencyMode !== undefined
+      ? parseRecencyMode(patch.recencyMode)
+      : (existing.recencyMode ?? 'balanced');
+
   db.prepare(
     `UPDATE tone_profiles
-     SET name = ?, description = ?, sample_messages_json = ?, conversation_pairs_json = ?, style_summary = ?, tone_settings_json = ?, is_default = ?, updated_at = ?
+     SET name = ?, description = ?, sample_messages_json = ?, sample_weights_json = ?, recency_mode = ?, conversation_pairs_json = ?, style_summary = ?, tone_settings_json = ?, is_default = ?, updated_at = ?
      WHERE id = ?`
   ).run(
     patch.name ?? existing.name,
     patch.description ?? existing.description,
     JSON.stringify(patch.sampleMessages ?? existing.sampleMessages),
+    JSON.stringify(nextWeights),
+    nextRecencyMode,
     JSON.stringify(patch.conversationPairs ?? existing.conversationPairs),
     patch.styleSummary ?? existing.styleSummary,
     JSON.stringify(patch.settings ?? existing.settings),
@@ -1759,6 +1818,7 @@ export function prependToneConversationPair(
   const deduped = existing.conversationPairs.filter(
     (p) => !(p.incoming.trim() === incoming && p.reply.trim() === reply)
   );
+  const todayIso = new Date().toISOString().slice(0, 10);
   const nextPairs: ToneConversationPair[] = [
     {
       id: `pair_learn_${Date.now()}_${crypto.randomUUID().slice(0, 4)}`,
@@ -1766,6 +1826,8 @@ export function prependToneConversationPair(
       reply,
       ...(rejectedReply && rejectedReply !== reply ? { rejectedReply } : {}),
       note: pair.note || '교정 학습',
+      recencyScore: 1,
+      sentDate: todayIso,
     },
     ...deduped,
   ].slice(0, 1000);

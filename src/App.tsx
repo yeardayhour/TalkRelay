@@ -22,6 +22,7 @@ import type {
   MemoryCategory,
   PersonaMemory,
   QueueItem,
+  RecencyWeightMode,
   ReplyMode,
   Room,
   RoomType,
@@ -370,6 +371,8 @@ export default function App() {
     name: string;
     description: string;
     sampleMessages: string[];
+    sampleWeights?: number[];
+    recencyMode?: RecencyWeightMode;
     conversationPairs: ToneConversationPair[];
     styleSummary: string;
     settings: ToneSettings;

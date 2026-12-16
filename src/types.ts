@@ -15,6 +15,7 @@ export type ProfanityLevel = 'none' | 'mild' | 'moderate';
 export type SplitLevel = 'single' | 'moderate' | 'frequent';
 export type EmoticonCap = 'low' | 'normal' | 'frequent';
 export type TypoLevel = 'none' | 'subtle' | 'natural';
+export type RecencyWeightMode = 'recent_focus' | 'balanced' | 'uniform';
 
 export interface ToneSettings {
   profanityLevel: ProfanityLevel;
@@ -30,6 +31,8 @@ export interface ToneConversationPair {
   reply: string;
   rejectedReply?: string;
   note?: string;
+  recencyScore?: number;
+  sentDate?: string;
 }
 
 export const DEFAULT_TONE_SETTINGS: ToneSettings = {
@@ -45,6 +48,8 @@ export interface ToneProfile {
   name: string;
   description: string;
   sampleMessages: string[];
+  sampleWeights?: number[];
+  recencyMode?: RecencyWeightMode;
   conversationPairs: ToneConversationPair[];
   styleSummary: string;
   settings: ToneSettings;

@@ -26,6 +26,7 @@ import {
   type MemoryCategory,
   type PersonaMemory,
   type ProfanityLevel,
+  type RecencyWeightMode,
   type ReplyInsights,
   type Room,
   type SplitLevel,
@@ -44,6 +45,8 @@ interface ToneLearningViewProps {
     name: string;
     description: string;
     sampleMessages: string[];
+    sampleWeights?: number[];
+    recencyMode?: RecencyWeightMode;
     conversationPairs: ToneConversationPair[];
     styleSummary: string;
     settings: ToneSettings;
@@ -82,10 +85,14 @@ interface AnalyzedTraits {
 interface ExtractedKakaoStats {
   totalMyMessages: number;
   avgLength: number;
+  recentAvgLength: number;
   multiBubblePct: number;
   kkPct: number;
   gDashPct: number;
   skippedBotPoliteCount: number;
+  dateRangeLabel: string | null;
+  recentSharePct: number;
+  recencyMode: RecencyWeightMode;
 }
 
 interface PreviewTurn {
@@ -126,18 +133,56 @@ const SKIP_MEDIA_SET = new Set([
 const POLITE_BOT_REGEX =
   /(?:입니다|습니다|세요|해요|드려요|할게요|이에요|예요|군요|네요|드릴게요|있어요|없어요|같아요)[.!?~\s]*$|:\)\s*$/;
 
+const RECENCY_MODE_OPTIONS: Array<{
+  id: RecencyWeightMode;
+  label: string;
+  desc: string;
+}> = [
+  {
+    id: 'recent_focus',
+    label: '최신 집중',
+    desc: '최근 구간 약 80% 집중 반영',
+  },
+  {
+    id: 'balanced',
+    label: '최신 가중 (권장)',
+    desc: '최근 30% 구간에 65%+ 가중치',
+  },
+  {
+    id: 'uniform',
+    label: '전체 균등',
+    desc: '과거와 최근 동일 비중',
+  },
+];
+
+function parseDateTokensToIso(
+  yearRaw: string,
+  monthRaw: string,
+  dayRaw: string
+): { iso: string; ts: number } | null {
+  const y = Number(yearRaw);
+  const m = Number(monthRaw);
+  const d = Number(dayRaw);
+  if (y < 2010 || y > 2040 || m < 1 || m > 12 || d < 1 || d > 31) return null;
+  const ts = Date.UTC(y, m - 1, d);
+  const iso = `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+  return { iso, ts };
+}
+
 function detectSpeakersFromKakaoText(rawText: string): Array<{ name: string; count: number }> {
   const lines = rawText.split(/\r?\n/);
   const pcRegex = /^\[([^\]]+)\]\s+\[(?:오전|오후|AM|PM)\s*\d{1,2}:\d{2}\]\s*(.+)$/;
   const mobileRegex =
     /^\d{4}년\s+\d{1,2}월\s+\d{1,2}일\s+(?:오전|오후)\s+\d{1,2}:\d{2},\s*([^:]+?)\s*:\s*(.+)$/;
+  const mobileDotRegex =
+    /^\d{4}\.\s*\d{1,2}\.\s*\d{1,2}\.?\s+(?:(?:오전|오후|AM|PM)\s+)?\d{1,2}:\d{2},\s*([^:]+?)\s*:\s*(.+)$/;
   const counts = new Map<string, number>();
 
   for (const rawLine of lines) {
     const line = rawLine.trim();
     if (!line) continue;
     const pcMatch = line.match(pcRegex);
-    const mobMatch = pcMatch ? null : line.match(mobileRegex);
+    const mobMatch = pcMatch ? null : line.match(mobileRegex) ?? line.match(mobileDotRegex);
     const sender = (pcMatch?.[1] ?? mobMatch?.[1] ?? '').trim();
     if (sender && sender.length <= 30) {
       counts.set(sender, (counts.get(sender) ?? 0) + 1);
@@ -156,34 +201,126 @@ function sampleEvenly<T>(items: T[], limit: number): T[] {
   return Array.from({ length: limit }, (_, idx) => items[Math.floor(idx * step)]);
 }
 
+function computeRecencyScore(progress: number, mode: RecencyWeightMode): number {
+  const p = Math.max(0, Math.min(1, progress));
+  if (mode === 'uniform') return 1;
+  if (mode === 'recent_focus') {
+    return Number((0.1 + 0.9 * Math.pow(p, 3.5)).toFixed(3));
+  }
+  return Number((0.2 + 0.8 * Math.pow(p, 2.2)).toFixed(3));
+}
+
+function sampleWithRecencyBias<T extends { progress: number }>(
+  items: T[],
+  limit: number,
+  mode: RecencyWeightMode
+): T[] {
+  if (items.length <= limit) return [...items];
+  if (mode === 'uniform') return sampleEvenly(items, limit);
+
+  const ordered = [...items].sort((a, b) => a.progress - b.progress);
+  const recentThreshold = mode === 'recent_focus' ? 0.75 : 0.70;
+  const midThreshold = mode === 'recent_focus' ? 0.35 : 0.30;
+
+  const recentBucket = ordered.filter((it) => it.progress >= recentThreshold);
+  const midBucket = ordered.filter(
+    (it) => it.progress >= midThreshold && it.progress < recentThreshold
+  );
+  const oldBucket = ordered.filter((it) => it.progress < midThreshold);
+
+  const recentRatio = mode === 'recent_focus' ? 0.82 : 0.65;
+  const midRatio = mode === 'recent_focus' ? 0.13 : 0.23;
+
+  const recentQuota = Math.round(limit * recentRatio);
+  const midQuota = Math.round(limit * midRatio);
+  const oldQuota = Math.max(0, limit - recentQuota - midQuota);
+
+  const pickedSet = new Set<T>();
+  const addItems = (list: T[]) => {
+    for (const item of list) {
+      if (pickedSet.size < limit) pickedSet.add(item);
+    }
+  };
+
+  addItems(sampleEvenly(recentBucket, recentQuota));
+  addItems(sampleEvenly(midBucket, midQuota));
+  addItems(sampleEvenly(oldBucket, oldQuota));
+
+  // If any tier was sparse, backfill from newest-first remaining items
+  if (pickedSet.size < limit) {
+    const remainingNewestFirst = [...ordered].reverse().filter((it) => !pickedSet.has(it));
+    addItems(sampleEvenly(remainingNewestFirst, limit - pickedSet.size));
+  }
+
+  return Array.from(pickedSet);
+}
+
 function extractKakaoDataForSpeaker(
   rawText: string,
-  speakerName: string
+  speakerName: string,
+  recencyMode: RecencyWeightMode = 'balanced'
 ): {
   samples: string[];
+  sampleWeights: number[];
   pairs: ToneConversationPair[];
   excerpts: string[];
   stats: ExtractedKakaoStats | null;
 } {
   const target = speakerName.trim();
-  if (!target) return { samples: [], pairs: [], excerpts: [], stats: null };
+  if (!target) {
+    return { samples: [], sampleWeights: [], pairs: [], excerpts: [], stats: null };
+  }
 
   const lines = rawText.split(/\r?\n/);
 
+  const dateDividerKorRegex =
+    /^-*\s*(\d{4})년\s+(\d{1,2})월\s+(\d{1,2})일(?:\s+[가-힣]+요일)?\s*-*$/;
+  const dateDividerDotRegex = /^-*\s*(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})\.?\s*-*$/;
   const pcRegex = /^\[([^\]]+)\]\s+\[(?:오전|오후|AM|PM)\s*\d{1,2}:\d{2}\]\s*(.+)$/;
   const mobileRegex =
-    /^\d{4}년\s+\d{1,2}월\s+\d{1,2}일\s+(?:오전|오후)\s+\d{1,2}:\d{2},\s*([^:]+?)\s*:\s*(.+)$/;
+    /^(\d{4})년\s+(\d{1,2})월\s+(\d{1,2})일\s+(?:오전|오후)\s+\d{1,2}:\d{2},\s*([^:]+?)\s*:\s*(.+)$/;
+  const mobileDotRegex =
+    /^(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})\.?\s+(?:(?:오전|오후|AM|PM)\s+)?\d{1,2}:\d{2},\s*([^:]+?)\s*:\s*(.+)$/;
   const simpleRegex = /^([^:\[\]]{1,24})\s*:\s*(.+)$/;
+  const systemLineRegex =
+    /^(?:저장한 날짜\s*:|.+님과 카카오톡 대화|.*님이 (?:들어왔습니다|나갔습니다|메시지를 삭제했습니다)\.?|채팅방 관리자가 메시지를 가렸습니다\.?)$/;
 
   interface ParsedMsg {
     sender: string;
     content: string;
+    sentDate?: string;
+    timestampMs?: number;
   }
 
   const rawParsed: ParsedMsg[] = [];
+  let currentDateIso: string | undefined;
+  let currentDateTs: number | undefined;
+
   for (const rawLine of lines) {
     const line = rawLine.trim();
     if (!line) continue;
+
+    const divKor = line.match(dateDividerKorRegex);
+    if (divKor) {
+      const parsedDate = parseDateTokensToIso(divKor[1], divKor[2], divKor[3]);
+      if (parsedDate) {
+        currentDateIso = parsedDate.iso;
+        currentDateTs = parsedDate.ts;
+      }
+      continue;
+    }
+    const divDot = line.match(dateDividerDotRegex);
+    if (divDot) {
+      const parsedDate = parseDateTokensToIso(divDot[1], divDot[2], divDot[3]);
+      if (parsedDate) {
+        currentDateIso = parsedDate.iso;
+        currentDateTs = parsedDate.ts;
+      }
+      continue;
+    }
+    if (systemLineRegex.test(line)) {
+      continue;
+    }
 
     let sender = '';
     let content = '';
@@ -195,13 +332,36 @@ function extractKakaoDataForSpeaker(
     } else {
       const mobMatch = line.match(mobileRegex);
       if (mobMatch) {
-        sender = mobMatch[1].trim();
-        content = mobMatch[2].trim();
+        const parsedDate = parseDateTokensToIso(mobMatch[1], mobMatch[2], mobMatch[3]);
+        if (parsedDate) {
+          currentDateIso = parsedDate.iso;
+          currentDateTs = parsedDate.ts;
+        }
+        sender = mobMatch[4].trim();
+        content = mobMatch[5].trim();
       } else {
-        const simMatch = line.match(simpleRegex);
-        if (simMatch) {
-          sender = simMatch[1].trim();
-          content = simMatch[2].trim();
+        const mobDotMatch = line.match(mobileDotRegex);
+        if (mobDotMatch) {
+          const parsedDate = parseDateTokensToIso(mobDotMatch[1], mobDotMatch[2], mobDotMatch[3]);
+          if (parsedDate) {
+            currentDateIso = parsedDate.iso;
+            currentDateTs = parsedDate.ts;
+          }
+          sender = mobDotMatch[4].trim();
+          content = mobDotMatch[5].trim();
+        } else {
+          const simMatch = line.match(simpleRegex);
+          if (simMatch) {
+            sender = simMatch[1].trim();
+            content = simMatch[2].trim();
+          } else if (rawParsed.length > 0 && !line.startsWith('---')) {
+            // Multi-line continuation of previous message
+            const last = rawParsed[rawParsed.length - 1];
+            if (last.content.length < 300) {
+              last.content = `${last.content} ${line}`.trim();
+            }
+            continue;
+          }
         }
       }
     }
@@ -215,7 +375,12 @@ function extractKakaoDataForSpeaker(
     ) {
       continue;
     }
-    rawParsed.push({ sender, content });
+    rawParsed.push({
+      sender,
+      content,
+      sentDate: currentDateIso,
+      timestampMs: currentDateTs,
+    });
   }
 
   // Check if speaker's authentic style is predominantly informal; if so, filter polite AI-bot test outliers
@@ -233,20 +398,60 @@ function extractKakaoDataForSpeaker(
     return true;
   });
 
+  if (parsed.length === 0) {
+    return { samples: [], sampleWeights: [], pairs: [], excerpts: [], stats: null };
+  }
+
+  // Compute timeline bounds (blend date timestamp + message index so same-day order stays monotonic)
+  const datedMsgs = parsed.filter((m) => typeof m.timestampMs === 'number');
+  const minTs = datedMsgs.length > 0 ? datedMsgs[0].timestampMs! : 0;
+  const maxTs = datedMsgs.length > 0 ? datedMsgs[datedMsgs.length - 1].timestampMs! : 0;
+  const hasDateSpan = datedMsgs.length >= 2 && maxTs > minTs;
+  const minDateLabel = datedMsgs[0]?.sentDate?.replace(/-/g, '.') ?? null;
+  const maxDateLabel = datedMsgs[datedMsgs.length - 1]?.sentDate?.replace(/-/g, '.') ?? null;
+  const dateRangeLabel =
+    minDateLabel && maxDateLabel
+      ? minDateLabel === maxDateLabel
+        ? minDateLabel
+        : `${minDateLabel} ~ ${maxDateLabel}`
+      : null;
+
+  const parsedWithProgress = parsed.map((m, idx) => {
+    const posProg = parsed.length > 1 ? idx / (parsed.length - 1) : 1;
+    const dateProg =
+      hasDateSpan && typeof m.timestampMs === 'number'
+        ? Math.max(0, Math.min(1, (m.timestampMs - minTs) / (maxTs - minTs)))
+        : posProg;
+    const progress = hasDateSpan ? dateProg * 0.85 + posProg * 0.15 : posProg;
+    return { ...m, progress };
+  });
+
   // Group consecutive messages by the same speaker into turns
-  const turns: Array<{ sender: string; lines: string[] }> = [];
-  for (const msg of parsed) {
+  const turns: Array<{
+    sender: string;
+    lines: string[];
+    progress: number;
+    sentDate?: string;
+  }> = [];
+  for (const msg of parsedWithProgress) {
     const prev = turns[turns.length - 1];
     if (prev && prev.sender === msg.sender) {
       prev.lines.push(msg.content);
+      prev.progress = msg.progress;
+      if (msg.sentDate) prev.sentDate = msg.sentDate;
     } else {
-      turns.push({ sender: msg.sender, lines: [msg.content] });
+      turns.push({
+        sender: msg.sender,
+        lines: [msg.content],
+        progress: msg.progress,
+        sentDate: msg.sentDate,
+      });
     }
   }
 
-  const myMessages: string[] = [];
-  const extractedPairs: ToneConversationPair[] = [];
-  const richExcerpts: string[] = [];
+  const myMessagesWithMeta: Array<{ text: string; progress: number; sentDate?: string }> = [];
+  const extractedPairsWithMeta: Array<ToneConversationPair & { progress: number }> = [];
+  const richExcerptsWithMeta: Array<{ text: string; progress: number }> = [];
   let myTurnCount = 0;
   let multiBubbleTurns = 0;
 
@@ -259,8 +464,20 @@ function extractKakaoDataForSpeaker(
       multiBubbleTurns++;
     }
     for (const l of turn.lines) {
-      myMessages.push(l);
+      myMessagesWithMeta.push({ text: l, progress: turn.progress, sentDate: turn.sentDate });
     }
+
+    const recencyScore = computeRecencyScore(turn.progress, recencyMode);
+    const tierTag =
+      recencyMode === 'uniform'
+        ? turn.sentDate || ''
+        : [
+            turn.sentDate,
+            turn.progress >= 0.7 ? '최신' : turn.progress >= 0.35 ? '최근' : '과거',
+          ]
+            .filter(Boolean)
+            .join(' · ');
+    const tagPrefix = tierTag ? `[${tierTag}] ` : '';
 
     const joinedMyReply = turn.lines.slice(0, 4).join(' / ').trim();
     const prevTurn = i > 0 ? turns[i - 1] : null;
@@ -268,66 +485,106 @@ function extractKakaoDataForSpeaker(
       const incoming = prevTurn.lines.slice(-2).join(' ').trim();
       const reply = turn.lines.slice(0, 3).join('\n').trim();
       if (incoming.length >= 2 && reply.length >= 1 && reply.length <= 250) {
-        extractedPairs.push({
+        extractedPairsWithMeta.push({
           id: `pair_imp_${i}_${Math.random().toString(36).slice(2, 6)}`,
           incoming: incoming.slice(0, 200),
           reply,
+          recencyScore,
+          ...(turn.sentDate ? { sentDate: turn.sentDate } : {}),
+          progress: turn.progress,
         });
       }
       if (joinedMyReply.length >= 6 || incoming.length >= 10) {
-        richExcerpts.push(
-          `[${prevTurn.sender}]: ${incoming.slice(0, 140)} → [${target}]: ${joinedMyReply.slice(0, 180)}`
-        );
+        richExcerptsWithMeta.push({
+          text: `${tagPrefix}[${prevTurn.sender}]: ${incoming.slice(0, 140)} → [${target}]: ${joinedMyReply.slice(0, 180)}`,
+          progress: turn.progress,
+        });
       }
     } else if (joinedMyReply.length >= 10) {
-      richExcerpts.push(`[${target}]: ${joinedMyReply.slice(0, 200)}`);
+      richExcerptsWithMeta.push({
+        text: `${tagPrefix}[${target}]: ${joinedMyReply.slice(0, 200)}`,
+        progress: turn.progress,
+      });
     }
   }
 
-  if (myMessages.length === 0) {
-    return { samples: [], pairs: [], excerpts: [], stats: null };
+  if (myMessagesWithMeta.length === 0) {
+    return { samples: [], sampleWeights: [], pairs: [], excerpts: [], stats: null };
   }
 
-  const totalChars = myMessages.reduce((acc, m) => acc + m.length, 0);
-  const kkCount = myMessages.filter((m) => /ㅋ{1,}/.test(m)).length;
-  const gDashCount = myMessages.filter((m) => m.includes('ㄱ-')).length;
+  const totalChars = myMessagesWithMeta.reduce((acc, m) => acc + m.text.length, 0);
+  const recentMsgs = myMessagesWithMeta.filter((m) => m.progress >= 0.7);
+  const recentAvgLength =
+    recentMsgs.length > 0
+      ? Math.round(
+          (recentMsgs.reduce((acc, m) => acc + m.text.length, 0) / recentMsgs.length) * 10
+        ) / 10
+      : Math.round((totalChars / myMessagesWithMeta.length) * 10) / 10;
+  const kkCount = myMessagesWithMeta.filter((m) => /ㅋ{1,}/.test(m.text)).length;
+  const gDashCount = myMessagesWithMeta.filter((m) => m.text.includes('ㄱ-')).length;
 
-  const stats: ExtractedKakaoStats = {
-    totalMyMessages: myMessages.length,
-    avgLength: Math.round((totalChars / myMessages.length) * 10) / 10,
-    multiBubblePct: myTurnCount > 0 ? Math.round((multiBubbleTurns / myTurnCount) * 100) : 0,
-    kkPct: Math.round((kkCount / myMessages.length) * 100),
-    gDashPct: Math.round((gDashCount / myMessages.length) * 100),
-    skippedBotPoliteCount,
-  };
-
-  // Sample diverse non-trivial messages evenly across the entire chat timeline
-  const uniqueSamplesAll = Array.from(
-    new Set(myMessages.filter((m) => m.length >= 3 && m.length <= 80))
+  // Deduplicate sample messages keeping the latest occurrence's progress/weight
+  const sampleLatestMap = new Map<string, { text: string; progress: number }>();
+  const filteredSamplesAll = myMessagesWithMeta.filter(
+    (m) => m.text.length >= 3 && m.text.length <= 80
   );
-  const uniqueSamples = sampleEvenly(
-    uniqueSamplesAll.length >= 10 ? uniqueSamplesAll : Array.from(new Set(myMessages)),
-    150
+  const sampleSource = filteredSamplesAll.length >= 10 ? filteredSamplesAll : myMessagesWithMeta;
+  for (const m of sampleSource) {
+    sampleLatestMap.set(m.text, { text: m.text, progress: m.progress });
+  }
+  const sampledSamplesMeta = sampleWithRecencyBias(
+    Array.from(sampleLatestMap.values()),
+    150,
+    recencyMode
+  ).sort((a, b) => b.progress - a.progress);
+
+  const uniqueSamples = sampledSamplesMeta.map((s) => s.text);
+  const sampleWeights = sampledSamplesMeta.map((s) =>
+    computeRecencyScore(s.progress, recencyMode)
   );
 
-  // Deduplicate pairs & filter out repetitive single-profanity replies from automatic pool
-  const seenPairKeys = new Set<string>();
-  const uniquePairs: ToneConversationPair[] = [];
-  for (const p of extractedPairs) {
+  // Deduplicate pairs keeping the latest occurrence when identical
+  const pairMap = new Map<string, ToneConversationPair & { progress: number }>();
+  for (const p of extractedPairsWithMeta) {
     const key = `${p.incoming}::${p.reply}`;
     const replyCompact = p.reply.replace(/\s+/g, '');
     if (replyCompact.length < 2) continue;
-    if (!seenPairKeys.has(key)) {
-      seenPairKeys.add(key);
-      uniquePairs.push(p);
-    }
+    pairMap.set(key, p);
   }
+  const uniquePairs = Array.from(pairMap.values());
 
-  const finalPairs = sampleEvenly(uniquePairs, 800);
-  const finalExcerpts = sampleEvenly(richExcerpts, 200);
+  const sampledPairsMeta = sampleWithRecencyBias(uniquePairs, 800, recencyMode).sort(
+    (a, b) => b.progress - a.progress
+  );
+  const recentPickedCount = sampledPairsMeta.filter((p) => p.progress >= 0.7).length;
+  const recentSharePct =
+    sampledPairsMeta.length > 0
+      ? Math.round((recentPickedCount / sampledPairsMeta.length) * 100)
+      : 0;
+
+  const finalPairs: ToneConversationPair[] = sampledPairsMeta.map(
+    ({ progress: _p, ...rest }) => rest
+  );
+  const finalExcerpts = sampleWithRecencyBias(richExcerptsWithMeta, 200, recencyMode)
+    .sort((a, b) => b.progress - a.progress)
+    .map((e) => e.text);
+
+  const stats: ExtractedKakaoStats = {
+    totalMyMessages: myMessagesWithMeta.length,
+    avgLength: Math.round((totalChars / myMessagesWithMeta.length) * 10) / 10,
+    recentAvgLength,
+    multiBubblePct: myTurnCount > 0 ? Math.round((multiBubbleTurns / myTurnCount) * 100) : 0,
+    kkPct: Math.round((kkCount / myMessagesWithMeta.length) * 100),
+    gDashPct: Math.round((gDashCount / myMessagesWithMeta.length) * 100),
+    skippedBotPoliteCount,
+    dateRangeLabel,
+    recentSharePct,
+    recencyMode,
+  };
 
   return {
     samples: uniqueSamples,
+    sampleWeights,
     pairs: finalPairs,
     excerpts: finalExcerpts,
     stats,
@@ -351,6 +608,8 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
   const [name, setName] = useState('내 평소 말투');
   const [description, setDescription] = useState('');
   const [samplesText, setSamplesText] = useState('');
+  const [sampleWeights, setSampleWeights] = useState<number[]>([]);
+  const [recencyMode, setRecencyMode] = useState<RecencyWeightMode>('balanced');
   const [conversationPairs, setConversationPairs] = useState<ToneConversationPair[]>([]);
   const [styleSummary, setStyleSummary] = useState('');
   const [suggestedStyleFromTxt, setSuggestedStyleFromTxt] = useState<string | null>(null);
@@ -426,6 +685,8 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
     setName(profile.name);
     setDescription(profile.description);
     setSamplesText(profile.sampleMessages.join('\n'));
+    setSampleWeights(profile.sampleWeights ?? []);
+    setRecencyMode(profile.recencyMode ?? 'balanced');
     setConversationPairs(profile.conversationPairs || []);
     setStyleSummary(profile.styleSummary);
     setSettings({ ...DEFAULT_TONE_SETTINGS, ...(profile.settings ?? {}) });
@@ -443,6 +704,8 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
     setName('');
     setDescription('');
     setSamplesText('');
+    setSampleWeights([]);
+    setRecencyMode('balanced');
     setConversationPairs([]);
     setStyleSummary('');
     setSettings({ ...DEFAULT_TONE_SETTINGS });
@@ -465,6 +728,13 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
     [samplesText]
   );
 
+  const effectiveSampleWeights = useMemo(() => {
+    if (sampleWeights.length === sampleList.length && sampleList.length > 0) {
+      return sampleWeights;
+    }
+    return undefined;
+  }, [sampleWeights, sampleList.length]);
+
   const handleAnalyze = async () => {
     if (sampleList.length < 2 && conversationPairs.length < 2) {
       setError('말투를 분석하려면 본인 카톡 문장 또는 대화 쌍을 최소 2개 이상 입력해 주세요.');
@@ -480,6 +750,8 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
         body: JSON.stringify({
           name: name.trim() || '내 말투',
           sampleMessages: sampleList,
+          sampleWeights: effectiveSampleWeights,
+          recencyMode,
           conversationPairs,
           userNotes: description.trim(),
         }),
@@ -490,7 +762,11 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
       }
       setStyleSummary(data.styleSummary || '');
       setTraits(data.traits || null);
-      setNotice('AI가 실제 문장과 대화 맥락을 분석해 균형 잡힌 말투 지침을 생성했습니다.');
+      setNotice(
+        recencyMode === 'uniform'
+          ? 'AI가 실제 문장과 대화 맥락을 분석해 균형 잡힌 말투 지침을 생성했습니다.'
+          : 'AI가 최신 대화 가중치를 우선 반영해 현재 말투에 가까운 지침을 생성했습니다.'
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : '분석 중 오류가 발생했습니다.');
     } finally {
@@ -514,6 +790,7 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
           name: name.trim() || '내 말투',
           styleSummary: styleSummary.trim(),
           sampleMessages: sampleList,
+          sampleWeights: effectiveSampleWeights,
           conversationPairs,
           settings,
         }),
@@ -566,6 +843,8 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
         name: trimmedName,
         description: description.trim(),
         sampleMessages: sampleList,
+        sampleWeights: effectiveSampleWeights ?? [],
+        recencyMode,
         conversationPairs,
         styleSummary: styleSummary.trim(),
         settings,
@@ -601,6 +880,8 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
           name: name.trim() || '내 말투',
           styleSummary: styleSummary.trim(),
           sampleMessages: sampleList,
+          sampleWeights: effectiveSampleWeights,
+          recencyMode,
           conversationPairs,
           settings,
           recentTurns,
@@ -641,6 +922,8 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
           id: `pair_manual_${Date.now()}`,
           incoming: inc,
           reply: rep,
+          recencyScore: 1,
+          sentDate: new Date().toISOString().slice(0, 10),
         },
         ...prev,
       ].slice(0, 1000)
@@ -662,6 +945,8 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
             ? { rejectedReply: turn.replyText.trim() }
             : {}),
           note: '교정 학습',
+          recencyScore: 1,
+          sentDate: new Date().toISOString().slice(0, 10),
         },
         ...prev,
       ].slice(0, 1000)
@@ -697,30 +982,73 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
       return;
     }
     const sourceText = getActiveKakaoSourceText();
-    const { samples, pairs, excerpts, stats } = extractKakaoDataForSpeaker(
-      sourceText,
-      importSpeaker
-    );
+    const { samples, sampleWeights: nextWeights, pairs, excerpts, stats } =
+      extractKakaoDataForSpeaker(sourceText, importSpeaker, recencyMode);
     if (samples.length === 0 && pairs.length === 0) {
       setImportStatus(
         `"${importSpeaker.trim()}" 이름으로 보낸 메시지를 찾지 못했습니다. 이름 철자를 확인해 주세요.`
       );
       return;
     }
-    const mergedSamples = Array.from(new Set([...sampleList, ...samples])).slice(0, 150);
-    setSamplesText(mergedSamples.join('\n'));
-    setConversationPairs((prev) => {
-      const existingKeys = new Set(prev.map((p) => `${p.incoming}::${p.reply}`));
-      const additions = pairs.filter((p) => !existingKeys.has(`${p.incoming}::${p.reply}`));
-      return [...prev, ...additions].slice(0, 1000);
+
+    // Prioritize newly extracted (recency-weighted) samples ahead of older manual lines while keeping unique
+    const weightMap = new Map<string, number>();
+    samples.forEach((s, idx) => {
+      weightMap.set(s, nextWeights[idx] ?? 1);
     });
+    sampleList.forEach((s, idx) => {
+      if (!weightMap.has(s)) {
+        weightMap.set(s, effectiveSampleWeights?.[idx] ?? 0.65);
+      }
+    });
+    const mergedEntries = Array.from(weightMap.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 150);
+    setSamplesText(mergedEntries.map(([text]) => text).join('\n'));
+    setSampleWeights(mergedEntries.map(([, w]) => w));
+
+    setConversationPairs((prev) => {
+      // Keep user-edited/manual pairs intact, update/merge imported pairs sorted by recency (newest first)
+      const preservedManual = prev.filter(
+        (p) => p.note === '교정 학습' || p.note === '승인 수정 학습' || p.id.startsWith('pair_manual_')
+      );
+      const previousImported = prev.filter(
+        (p) =>
+          p.note !== '교정 학습' &&
+          p.note !== '승인 수정 학습' &&
+          !p.id.startsWith('pair_manual_') &&
+          !p.id.startsWith('pair_imp_')
+      );
+      const map = new Map<string, ToneConversationPair>();
+      for (const p of [...preservedManual, ...pairs, ...previousImported]) {
+        const key = `${p.incoming}::${p.reply}`;
+        if (!map.has(key)) {
+          map.set(key, p);
+        }
+      }
+      return Array.from(map.values())
+        .sort((a, b) => {
+          const aPin = a.note === '교정 학습' || a.note === '승인 수정 학습' || a.id.startsWith('pair_manual_') ? 1 : 0;
+          const bPin = b.note === '교정 학습' || b.note === '승인 수정 학습' || b.id.startsWith('pair_manual_') ? 1 : 0;
+          if (aPin !== bPin) return bPin - aPin;
+          return (b.recencyScore ?? 0.5) - (a.recencyScore ?? 0.5);
+        })
+        .slice(0, 1000);
+    });
+
     setExtractedStats(stats);
     const botNote =
       stats && stats.skippedBotPoliteCount > 0
         ? ` (초기 봇 테스트성 존댓말 ${stats.skippedBotPoliteCount}건 자동 제외)`
         : '';
+    const recencyLabel =
+      recencyMode === 'recent_focus'
+        ? `최신 집중 (${stats?.recentSharePct ?? 0}% 최신 구간)`
+        : recencyMode === 'balanced'
+          ? `최신 가중 (${stats?.recentSharePct ?? 0}% 최신 구간)`
+          : '전체 균등';
     setImportStatus(
-      `내 문장 ${samples.length}개와 [상대 말 → 내 답장] 대화 쌍 ${pairs.length}개를 추출했습니다${botNote}.`
+      `[${recencyLabel}] 내 문장 ${samples.length}개와 대화 쌍 ${pairs.length}개를 추출했습니다${botNote}.`
     );
 
     if (includeMemoryWithAi && excerpts.length >= 3) {
@@ -738,7 +1066,7 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
     setNotice(null);
     try {
       const styleHint = stats
-        ? `총 ${stats.totalMyMessages}건 분석: 평균 ${stats.avgLength}자, 연속 말풍선 ${stats.multiBubblePct}%, ㅋㅋ 비율 ${stats.kkPct}%, ㄱ- 비율 ${stats.gDashPct}%`
+        ? `총 ${stats.totalMyMessages}건 분석${stats.dateRangeLabel ? ` (${stats.dateRangeLabel})` : ''}: 전체 평균 ${stats.avgLength}자 / 최신 구간 평균 ${stats.recentAvgLength}자, 연속 말풍선 ${stats.multiBubblePct}%, ㅋㅋ 비율 ${stats.kkPct}%, ㄱ- 비율 ${stats.gDashPct}%`
         : '';
       const res = await apiFetch('api/memories/extract-kakao', {
         method: 'POST',
@@ -747,6 +1075,7 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
           speakerName,
           excerpts,
           styleHint,
+          recencyMode,
           scope: importMemoryScope,
           scopeMode: importScopeMode,
         }),
@@ -764,9 +1093,16 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
         ? (data.curatedPairs as ToneConversationPair[])
         : [];
       if (curated.length > 0) {
+        const todayIso = new Date().toISOString().slice(0, 10);
         setConversationPairs((prev) => {
           const existingKeys = new Set(prev.map((p) => `${p.incoming}::${p.reply}`));
-          const additions = curated.filter((p) => !existingKeys.has(`${p.incoming}::${p.reply}`));
+          const additions = curated
+            .filter((p) => !existingKeys.has(`${p.incoming}::${p.reply}`))
+            .map((p) => ({
+              ...p,
+              recencyScore: 0.95,
+              sentDate: todayIso,
+            }));
           return [...additions, ...prev].slice(0, 1000);
         });
       }
@@ -780,7 +1116,7 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
       }
 
       setNotice(
-        `카톡 전체 내역에서 내 장기 기억 ${data.inserted ?? 0}건 추가(업데이트 ${data.updated ?? 0}건) 및 AI 정제 대화 쌍 ${curated.length}개를 반영했습니다.`
+        `카톡 전체 내역에서 최신 대화 가중을 반영해 장기 기억 ${data.inserted ?? 0}건 추가(업데이트 ${data.updated ?? 0}건) 및 AI 정제 대화 쌍 ${curated.length}개를 반영했습니다.`
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : '내 정보 추출 중 오류가 발생했습니다.');
@@ -1314,6 +1650,11 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
                         <p className="mt-0.5 text-xs text-slate-500 tabular-nums">
                           {tone.isDefault ? '기본 · ' : ''}
                           대화쌍 {pairCount}개 · 문장 {tone.sampleMessages.length}개
+                          {tone.recencyMode === 'recent_focus'
+                            ? ' · 최신 집중'
+                            : tone.recencyMode === 'uniform'
+                              ? ' · 전체 균등'
+                              : ' · 최신 가중'}
                         </p>
                       </button>
 
@@ -1432,6 +1773,44 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
                 </div>
               )}
 
+              {/* Recency Weighting Selector */}
+              <div className="rounded-lg border border-slate-200 bg-white p-3 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-slate-800">
+                    최신 대화 가중치 설정
+                  </span>
+                  <span className="text-[11px] text-slate-500">
+                    최신 대화일수록 문장·대화쌍 추출 비중과 문체 지문·답장 우선순위를 높게 반영
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
+                  {RECENCY_MODE_OPTIONS.map((opt) => {
+                    const active = recencyMode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setRecencyMode(opt.id)}
+                        className={`rounded-lg border px-2.5 py-1.5 text-left transition-colors ${
+                          active
+                            ? 'border-slate-900 bg-slate-900 text-white'
+                            : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                        }`}
+                      >
+                        <div className="text-[11px] font-semibold">{opt.label}</div>
+                        <div
+                          className={`text-[10px] ${
+                            active ? 'text-slate-300' : 'text-slate-500'
+                          }`}
+                        >
+                          {opt.desc}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
                 <div className="sm:col-span-6">
                   <label className="mb-1 block text-[11px] font-semibold text-slate-600">
@@ -1518,29 +1897,44 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
                 <p className="text-xs font-medium text-slate-700">{importStatus}</p>
               )}
               {extractedStats && (
-                <div className="grid grid-cols-2 gap-2 pt-1 sm:grid-cols-4">
-                  <div className="rounded-lg border border-slate-200 bg-white px-2.5 py-2">
-                    <div className="text-[10px] text-slate-500">추출 메시지</div>
-                    <div className="font-mono text-xs font-bold text-slate-900 tabular-nums">
-                      {extractedStats.totalMyMessages.toLocaleString()}건
+                <div className="space-y-2 pt-1">
+                  {extractedStats.dateRangeLabel && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-[11px] text-slate-600">
+                      <span>
+                        감지된 대화 기간:{' '}
+                        <strong className="font-mono text-slate-900">
+                          {extractedStats.dateRangeLabel}
+                        </strong>
+                      </span>
+                      <span className="font-mono text-slate-700">
+                        최신 30% 구간 반영 비중: <strong>{extractedStats.recentSharePct}%</strong>
+                      </span>
                     </div>
-                  </div>
-                  <div className="rounded-lg border border-slate-200 bg-white px-2.5 py-2">
-                    <div className="text-[10px] text-slate-500">평균 길이</div>
-                    <div className="font-mono text-xs font-bold text-slate-900 tabular-nums">
-                      {extractedStats.avgLength}자
+                  )}
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                    <div className="rounded-lg border border-slate-200 bg-white px-2.5 py-2">
+                      <div className="text-[10px] text-slate-500">추출 메시지</div>
+                      <div className="font-mono text-xs font-bold text-slate-900 tabular-nums">
+                        {extractedStats.totalMyMessages.toLocaleString()}건
+                      </div>
                     </div>
-                  </div>
-                  <div className="rounded-lg border border-slate-200 bg-white px-2.5 py-2">
-                    <div className="text-[10px] text-slate-500">연속 말풍선</div>
-                    <div className="font-mono text-xs font-bold text-slate-900 tabular-nums">
-                      {extractedStats.multiBubblePct}%
+                    <div className="rounded-lg border border-slate-200 bg-white px-2.5 py-2">
+                      <div className="text-[10px] text-slate-500">전체 / 최신 평균 길이</div>
+                      <div className="font-mono text-xs font-bold text-slate-900 tabular-nums">
+                        {extractedStats.avgLength}자 / {extractedStats.recentAvgLength}자
+                      </div>
                     </div>
-                  </div>
-                  <div className="rounded-lg border border-slate-200 bg-white px-2.5 py-2">
-                    <div className="text-[10px] text-slate-500">ㅋㅋ / ㄱ- 비율</div>
-                    <div className="font-mono text-xs font-bold text-slate-900 tabular-nums">
-                      {extractedStats.kkPct}% / {extractedStats.gDashPct}%
+                    <div className="rounded-lg border border-slate-200 bg-white px-2.5 py-2">
+                      <div className="text-[10px] text-slate-500">연속 말풍선</div>
+                      <div className="font-mono text-xs font-bold text-slate-900 tabular-nums">
+                        {extractedStats.multiBubblePct}%
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-slate-200 bg-white px-2.5 py-2">
+                      <div className="text-[10px] text-slate-500">ㅋㅋ / ㄱ- 비율</div>
+                      <div className="font-mono text-xs font-bold text-slate-900 tabular-nums">
+                        {extractedStats.kkPct}% / {extractedStats.gDashPct}%
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -1637,37 +2031,58 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
 
             {conversationPairs.length > 0 && (
               <ul className="max-h-56 space-y-2 overflow-y-auto pr-1">
-                {conversationPairs.map((pair) => (
-                  <li
-                    key={pair.id}
-                    className="flex items-start justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs"
-                  >
-                    <div className="min-w-0 flex-1 space-y-0.5">
-                      <div className="text-slate-500 truncate">
-                        <span className="font-semibold text-slate-700">상대:</span> {pair.incoming}
-                      </div>
-                      <div className="text-slate-900 whitespace-pre-wrap">
-                        <span className="font-semibold text-amber-700">나:</span>{' '}
-                        {pair.reply.replace(/\n+/g, ' / ')}
-                      </div>
-                      {pair.rejectedReply && (
-                        <div className="text-[11px] text-slate-400 line-through truncate">
-                          피할 AI 표현: {pair.rejectedReply.replace(/\n+/g, ' / ')}
-                        </div>
-                      )}
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setConversationPairs((prev) => prev.filter((p) => p.id !== pair.id))
-                      }
-                      title="대화 쌍 삭제"
-                      className="rounded p-1 text-slate-300 hover:bg-red-50 hover:text-red-600 shrink-0"
+                {conversationPairs.map((pair) => {
+                  const weightLabel =
+                    pair.note === '교정 학습' || pair.note === '승인 수정 학습'
+                      ? `${pair.note} · 최우선`
+                      : pair.sentDate
+                        ? `${pair.sentDate}${
+                            typeof pair.recencyScore === 'number' && pair.recencyScore >= 0.7
+                              ? ' · 최신'
+                              : ''
+                          }`
+                        : typeof pair.recencyScore === 'number' && pair.recencyScore >= 0.7
+                          ? '최신 대화'
+                          : null;
+                  return (
+                    <li
+                      key={pair.id}
+                      className="flex items-start justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs"
                     >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </li>
-                ))}
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex items-center justify-between gap-2 text-slate-500">
+                          <span className="truncate">
+                            <span className="font-semibold text-slate-700">상대:</span> {pair.incoming}
+                          </span>
+                          {weightLabel && (
+                            <span className="font-mono text-[10px] text-slate-400 shrink-0">
+                              {weightLabel}
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-slate-900 whitespace-pre-wrap">
+                          <span className="font-semibold text-amber-700">나:</span>{' '}
+                          {pair.reply.replace(/\n+/g, ' / ')}
+                        </div>
+                        {pair.rejectedReply && (
+                          <div className="text-[11px] text-slate-400 line-through truncate">
+                            피할 AI 표현: {pair.rejectedReply.replace(/\n+/g, ' / ')}
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setConversationPairs((prev) => prev.filter((p) => p.id !== pair.id))
+                        }
+                        title="대화 쌍 삭제"
+                        className="rounded p-1 text-slate-300 hover:bg-red-50 hover:text-red-600 shrink-0"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </div>
@@ -1683,6 +2098,7 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
                     type="button"
                     onClick={() => {
                       setSamplesText('');
+                      setSampleWeights([]);
                       setExtractedStats(null);
                       setNotice('문장 샘플을 비웠습니다.');
                     }}
@@ -1700,7 +2116,9 @@ export const ToneLearningView: React.FC<ToneLearningViewProps> = ({
               id="tone-samples"
               rows={5}
               value={samplesText}
-              onChange={(e) => setSamplesText(e.target.value)}
+              onChange={(e) => {
+                setSamplesText(e.target.value);
+              }}
               placeholder={`카톡 .txt를 불러오거나 자주 쓰는 말투 문장을 적어주세요.\n예:\n근데 그건좀 아닌듯\nㅇㅇ 나 지금 나가는중\n하.. 이걸또해야되나`}
               className="w-full rounded-lg border border-slate-200 px-3.5 py-2.5 text-sm leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
             />

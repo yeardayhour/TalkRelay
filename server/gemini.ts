@@ -6,6 +6,7 @@ import {
   type ChatMessage,
   type MemoryCategory,
   type PersonaMemory,
+  type RecencyWeightMode,
   type ReplyInsights,
   type Room,
   type SplitLevel,
@@ -552,8 +553,16 @@ const SIGNATURE_STOPWORDS = new Set([
   '있는', '없는', '같은', '너무', '완전', '조금', '많이', '잘', '못', '안', '좀',
 ]);
 
+function recencyToWeight(score: number | undefined, isCorrection = false): number {
+  if (isCorrection) return 2.4;
+  if (typeof score !== 'number' || !Number.isFinite(score)) return 1.0;
+  const clamped = Math.max(0.05, Math.min(1, score));
+  return 0.3 + 1.9 * clamped;
+}
+
 export interface StyleDna {
   sampleCount: number;
+  recencyWeighted: boolean;
   isPredominantlyBanmal: boolean;
   isPredominantlyPolite: boolean;
   medianChars: number;
@@ -577,51 +586,100 @@ export interface StyleDna {
 
 export function computeStyleDna(
   sampleMessages: string[],
-  conversationPairs: ToneConversationPair[]
+  conversationPairs: ToneConversationPair[],
+  sampleWeights?: number[],
+  recencyMode: RecencyWeightMode = 'balanced'
 ): StyleDna | null {
-  const rawUtterances: string[] = [];
-  for (const s of sampleMessages) {
+  const useRecency = recencyMode !== 'uniform';
+  const weightedMap = new Map<string, number>();
+  const rawWeightedUtterances: Array<{ text: string; weight: number }> = [];
+
+  sampleMessages.forEach((s, idx) => {
+    const rawW = useRecency && sampleWeights && sampleWeights[idx] !== undefined
+      ? recencyToWeight(sampleWeights[idx])
+      : 1.0;
     for (const line of s.split(/\r?\n/)) {
       const clean = line.trim();
-      if (clean) rawUtterances.push(clean);
+      if (!clean) continue;
+      rawWeightedUtterances.push({ text: clean, weight: rawW });
+      const prevW = weightedMap.get(clean) ?? 0;
+      if (rawW > prevW) weightedMap.set(clean, rawW);
     }
-  }
+  });
+
   for (const p of conversationPairs) {
+    const isCorr = p.note === '교정 학습' || p.note === '승인 수정 학습';
+    const rawW = useRecency ? recencyToWeight(p.recencyScore, isCorr) : (isCorr ? 1.5 : 1.0);
     for (const line of p.reply.split(/\r?\n/)) {
       const clean = line.trim();
-      if (clean) rawUtterances.push(clean);
+      if (!clean) continue;
+      rawWeightedUtterances.push({ text: clean, weight: rawW });
+      const prevW = weightedMap.get(clean) ?? 0;
+      if (rawW > prevW) weightedMap.set(clean, rawW);
     }
   }
 
-  const utterances = Array.from(new Set(rawUtterances));
+  const utterances = Array.from(weightedMap.entries()).map(([text, weight]) => ({ text, weight }));
   if (utterances.length < 3) return null;
 
-  const lengths = utterances.map((u) => u.length).sort((a, b) => a - b);
-  const medianChars = lengths[Math.floor(lengths.length * 0.5)] ?? 10;
-  const p75Chars = lengths[Math.floor(lengths.length * 0.75)] ?? 16;
+  const hasVariedWeights =
+    useRecency &&
+    (conversationPairs.some((p) => typeof p.recencyScore === 'number' && p.recencyScore < 0.99) ||
+      (sampleWeights?.some((w) => w < 0.99) ?? false));
 
-  const pairReplies = conversationPairs.map((p) => p.reply.trim()).filter(Boolean);
-  const multiBubbleCount = pairReplies.filter((r) => r.includes('\n')).length;
-  const multiBubbleRatePct =
-    pairReplies.length > 0 ? Math.round((multiBubbleCount / pairReplies.length) * 100) : 0;
+  const totalWeight = utterances.reduce((acc, u) => acc + u.weight, 0) || 1;
+  const weightedRatioPct = (predicate: (text: string) => boolean): number => {
+    let hitW = 0;
+    for (const u of utterances) {
+      if (predicate(u.text)) hitW += u.weight;
+    }
+    return Math.round((hitW / totalWeight) * 100);
+  };
 
-  const politeCount = utterances.filter((u) => POLITE_ENDING_REGEX.test(u)).length;
-  const politeRatio = politeCount / utterances.length;
+  // Weighted quantile for character length
+  const sortedByLen = [...utterances].sort((a, b) => a.text.length - b.text.length);
+  const weightedQuantile = (q: number): number => {
+    const target = totalWeight * q;
+    let acc = 0;
+    for (const item of sortedByLen) {
+      acc += item.weight;
+      if (acc >= target) return item.text.length;
+    }
+    return sortedByLen[sortedByLen.length - 1]?.text.length ?? 10;
+  };
+  const medianChars = weightedQuantile(0.5);
+  const p75Chars = weightedQuantile(0.75);
+
+  let pairTotalW = 0;
+  let multiBubbleW = 0;
+  for (const p of conversationPairs) {
+    const trimmed = p.reply.trim();
+    if (!trimmed) continue;
+    const isCorr = p.note === '교정 학습' || p.note === '승인 수정 학습';
+    const w = useRecency ? recencyToWeight(p.recencyScore, isCorr) : 1.0;
+    pairTotalW += w;
+    if (trimmed.includes('\n')) multiBubbleW += w;
+  }
+  const multiBubbleRatePct = pairTotalW > 0 ? Math.round((multiBubbleW / pairTotalW) * 100) : 0;
+
+  let politeWeight = 0;
+  for (const u of utterances) {
+    if (POLITE_ENDING_REGEX.test(u.text)) politeWeight += u.weight;
+  }
+  const politeRatio = politeWeight / totalWeight;
   const isPredominantlyBanmal = politeRatio < 0.12;
   const isPredominantlyPolite = politeRatio >= 0.45;
 
-  const kkRatePct = Math.round(
-    (utterances.filter((u) => /ㅋ/.test(u)).length / utterances.length) * 100
-  );
+  const kkRatePct = weightedRatioPct((u) => /ㅋ/.test(u));
 
-  // Modal ㅋ cluster length (e.g. 'ㅋㅋ' vs 'ㅋㅋㅋ')
+  // Modal ㅋ cluster length weighted by recency
   const kkLenCounts = new Map<number, number>();
-  for (const u of rawUtterances) {
-    const matches = u.match(/ㅋ+/g);
+  for (const u of rawWeightedUtterances) {
+    const matches = u.text.match(/ㅋ+/g);
     if (!matches) continue;
     for (const m of matches) {
       const bucket = Math.min(4, m.length);
-      kkLenCounts.set(bucket, (kkLenCounts.get(bucket) ?? 0) + 1);
+      kkLenCounts.set(bucket, (kkLenCounts.get(bucket) ?? 0) + u.weight);
     }
   }
   let preferredKk: string | null = null;
@@ -630,29 +688,19 @@ export function computeStyleDna(
     preferredKk = 'ㅋ'.repeat(topBucket);
   }
 
-  const exclaimRatePct = Math.round(
-    (utterances.filter((u) => u.includes('!')).length / utterances.length) * 100
-  );
-  const questionRatePct = Math.round(
-    (utterances.filter((u) => u.includes('?')).length / utterances.length) * 100
-  );
-  const periodEndRatePct = Math.round(
-    (utterances.filter((u) => /\.$/.test(u)).length / utterances.length) * 100
-  );
-  const tildeRatePct = Math.round(
-    (utterances.filter((u) => /~/.test(u)).length / utterances.length) * 100
-  );
-  const ellipsisRatePct = Math.round(
-    (utterances.filter((u) => /\.{2,}|…/.test(u)).length / utterances.length) * 100
-  );
-  const trailingConsonantRatePct = Math.round(
-    (utterances.filter((u) => /[ㅋㅎㅠㅜㅇㄴㄱ;]+$/.test(u)).length / utterances.length) * 100
-  );
-  const longEnough = utterances.filter((u) => u.length >= 6);
-  const noSpaceRatePct =
-    longEnough.length > 0
-      ? Math.round((longEnough.filter((u) => !u.includes(' ')).length / longEnough.length) * 100)
-      : 0;
+  const exclaimRatePct = weightedRatioPct((u) => u.includes('!'));
+  const questionRatePct = weightedRatioPct((u) => u.includes('?'));
+  const periodEndRatePct = weightedRatioPct((u) => /\.$/.test(u));
+  const tildeRatePct = weightedRatioPct((u) => /~/.test(u));
+  const ellipsisRatePct = weightedRatioPct((u) => /\.{2,}|…/.test(u));
+  const trailingConsonantRatePct = weightedRatioPct((u) => /[ㅋㅎㅠㅜㅇㄴㄱ;]+$/.test(u));
+
+  const longEnough = utterances.filter((u) => u.text.length >= 6);
+  const longEnoughW = longEnough.reduce((acc, u) => acc + u.weight, 0);
+  const noSpaceW = longEnough
+    .filter((u) => !u.text.includes(' '))
+    .reduce((acc, u) => acc + u.weight, 0);
+  const noSpaceRatePct = longEnoughW > 0 ? Math.round((noSpaceW / longEnoughW) * 100) : 0;
 
   const endingPatterns: Array<{ label: string; regex: RegExp }> = [
     { label: '~임/~함/~음', regex: /[임함음됨봄감줌](?:[ㅋㅎ?!.]*)$/ },
@@ -668,29 +716,37 @@ export function computeStyleDna(
   ];
 
   const endingCounts = endingPatterns
-    .map((ep) => ({
-      label: ep.label,
-      count: utterances.filter((u) => ep.regex.test(u)).length,
-    }))
+    .map((ep) => {
+      let score = 0;
+      let count = 0;
+      for (const u of utterances) {
+        if (ep.regex.test(u.text)) {
+          score += u.weight;
+          count++;
+        }
+      }
+      return { label: ep.label, score, count };
+    })
     .filter((e) => e.count >= 2)
-    .sort((a, b) => b.count - a.count)
+    .sort((a, b) => b.score - a.score)
     .slice(0, 5)
     .map((e) => e.label);
 
   const shortMap = new Map<string, number>();
-  const tokenMap = new Map<string, number>();
-  for (const r of rawUtterances) {
-    if (r.length <= 6) {
-      shortMap.set(r, (shortMap.get(r) ?? 0) + 1);
+  const tokenMap = new Map<string, { score: number; count: number }>();
+  for (const r of rawWeightedUtterances) {
+    if (r.text.length <= 6) {
+      shortMap.set(r.text, (shortMap.get(r.text) ?? 0) + r.weight);
     }
-    const words = r
+    const words = r.text
       .replace(/[.,!?~"']/g, ' ')
       .split(/\s+/)
       .map((w) => w.trim())
       .filter((w) => w.length >= 2 && w.length <= 8 && !SIGNATURE_STOPWORDS.has(w));
     for (const w of words) {
       if (!/^[ㅋㅎㅠㅜ]+$/.test(w)) {
-        tokenMap.set(w, (tokenMap.get(w) ?? 0) + 1);
+        const prev = tokenMap.get(w) ?? { score: 0, count: 0 };
+        tokenMap.set(w, { score: prev.score + r.weight, count: prev.count + 1 });
       }
     }
   }
@@ -699,21 +755,25 @@ export function computeStyleDna(
     .slice(0, 8)
     .map(([tok]) => tok);
 
-  const minTokenFreq = rawUtterances.length >= 40 ? 3 : 2;
+  const minTokenFreq = rawWeightedUtterances.length >= 40 ? 3 : 2;
   const topSignatureTokens = Array.from(tokenMap.entries())
-    .filter(([, count]) => count >= minTokenFreq)
-    .sort((a, b) => b[1] - a[1])
+    .filter(([, meta]) => meta.count >= minTokenFreq)
+    .sort((a, b) => b[1].score - a[1].score)
     .slice(0, 12)
     .map(([tok]) => tok);
 
   const HURRIED_SPELLING_REGEX =
     /(?:[햇잇겟갓왓봣렷졌쳤혓](?:어|아|지|다|는데|나|을|네|야|ㅋ|$)|됏|어케|외않|않[랫래햇]|볂|햌|앟|뭫|걑)/;
-  const hurriedMatches = utterances.filter((u) => HURRIED_SPELLING_REGEX.test(u));
-  const hurriedSpellingRatePct = Math.round((hurriedMatches.length / utterances.length) * 100);
-  const hurriedSpellingExamples = hurriedMatches.slice(0, 4);
+  const hurriedMatches = utterances.filter((u) => HURRIED_SPELLING_REGEX.test(u.text));
+  const hurriedSpellingRatePct = weightedRatioPct((u) => HURRIED_SPELLING_REGEX.test(u));
+  const hurriedSpellingExamples = [...hurriedMatches]
+    .sort((a, b) => b.weight - a.weight)
+    .slice(0, 4)
+    .map((u) => u.text);
 
   return {
     sampleCount: utterances.length,
+    recencyWeighted: hasVariedWeights,
     isPredominantlyBanmal,
     isPredominantlyPolite,
     medianChars,
@@ -744,8 +804,9 @@ function formatStyleDnaBlock(dna: StyleDna | null): string {
       ? '존댓말(해요체/합쇼체) 위주'
       : '반말/존댓말 혼합';
 
+  const weightLabel = dna.recencyWeighted ? ' · 최신 대화 가중 반영' : '';
   const lines: string[] = [
-    `[실측된 내 카톡 문체 지문 (${dna.sampleCount}개 발화 통계)]`,
+    `[실측된 내 카톡 문체 지문 (${dna.sampleCount}개 발화 통계${weightLabel})]`,
     `- 기본 화법: ${register}`,
     `- 실제 말풍선 길이: 중앙값 ${dna.medianChars}자 / 상위 75% ${dna.p75Chars}자 (이 길이를 훨씬 넘기는 장문 설명 금지)`,
     `- 빈도 통계: 연속 말풍선 분할 ${dna.multiBubbleRatePct}%, ㅋㅋ 포함 ${dna.kkRatePct}%${dna.preferredKk ? `(주로 "${dna.preferredKk}" 길이)` : ''}, 느낌표(!) ${dna.exclaimRatePct}%, 물음표(?) ${dna.questionRatePct}%, 물결(~) ${dna.tildeRatePct}%, 마침표(.) 끝맺음 ${dna.periodEndRatePct}%, 초성/자음 끝맺음 ${dna.trailingConsonantRatePct}%`,
@@ -971,15 +1032,31 @@ const QUESTION_CADENCE_REGEX = /[?？]$|(?:뭐|어디|언제|누구|왜|어떻|�
 
 function selectRepresentativeSamples(params: {
   sampleMessages: string[];
+  sampleWeights?: number[];
+  recencyMode?: RecencyWeightMode;
   incomingText: string;
   recentNorms: Set<string>;
   dna: StyleDna | null;
   limit?: number;
 }): string[] {
   const limit = params.limit ?? 22;
-  const cleanPool = Array.from(
-    new Set(params.sampleMessages.map((s) => s.trim()).filter((s) => s && !params.recentNorms.has(normalizeForSimilarity(s))))
-  );
+  const useRecency = params.recencyMode !== 'uniform';
+  const poolMap = new Map<string, number>();
+  params.sampleMessages.forEach((s, idx) => {
+    const clean = s.trim();
+    if (!clean || params.recentNorms.has(normalizeForSimilarity(clean))) return;
+    const w = useRecency && params.sampleWeights && params.sampleWeights[idx] !== undefined
+      ? params.sampleWeights[idx]
+      : 0.5;
+    if (!poolMap.has(clean) || w > poolMap.get(clean)!) {
+      poolMap.set(clean, w);
+    }
+  });
+
+  // Sort highest recency first so representative picks naturally favor recent speech
+  const cleanPool = Array.from(poolMap.entries())
+    .sort((a, b) => b[1] - a[1])
+    .map(([text]) => text);
   if (cleanPool.length <= limit) return cleanPool;
 
   const picked: string[] = [];
@@ -991,7 +1068,7 @@ function selectRepresentativeSamples(params: {
     }
   };
 
-  // 1. Short reactions anchored from Style DNA
+  // 1. Short reactions anchored from Style DNA (preferring recent matches)
   if (params.dna) {
     for (const sr of params.dna.topShortReactions.slice(0, 4)) {
       const match = cleanPool.find((s) => s === sr || s.includes(sr));
@@ -999,9 +1076,12 @@ function selectRepresentativeSamples(params: {
     }
   }
 
-  // 2. Lexically similar samples to the incoming topic/words
-  const lexSorted = [...cleanPool]
-    .map((s) => ({ s, sim: jaccardSimilarity(s, params.incomingText) }))
+  // 2. Lexically similar samples to the incoming topic/words (blended with recency)
+  const lexSorted = cleanPool
+    .map((s) => ({
+      s,
+      sim: jaccardSimilarity(s, params.incomingText) + (useRecency ? (poolMap.get(s) ?? 0.5) * 0.08 : 0),
+    }))
     .filter((x) => x.sim > 0.08)
     .sort((a, b) => b.sim - a.sim)
     .slice(0, 6);
@@ -1009,7 +1089,7 @@ function selectRepresentativeSamples(params: {
     addItem(x.s);
   }
 
-  // 3. Signature-token-rich utterances distributed evenly across the whole corpus
+  // 3. Signature-token-rich utterances weighted toward top/recent portion
   const sigTokens = params.dna?.topSignatureTokens ?? [];
   if (sigTokens.length > 0) {
     const sigSamples = cleanPool.filter((s) => sigTokens.some((tok) => s.includes(tok)));
@@ -1019,7 +1099,15 @@ function selectRepresentativeSamples(params: {
     }
   }
 
-  // 4. Evenly spaced baseline utterances across the full corpus
+  // 4. Fill ~75% of remaining slots from recent front half, ~25% from full spread
+  const remainingSlots = limit - picked.length;
+  const recentQuota = Math.ceil(remainingSlots * 0.75);
+  for (const s of cleanPool) {
+    if (picked.length >= limit || recentQuota <= 0) break;
+    addItem(s);
+    if (picked.length >= limit - (remainingSlots - recentQuota)) break;
+  }
+
   const step = Math.max(1, Math.floor(cleanPool.length / Math.max(1, limit - picked.length)));
   for (let i = 0; i < cleanPool.length && picked.length < limit; i += step) {
     addItem(cleanPool[i]);
@@ -1035,6 +1123,7 @@ function selectRepresentativeSamples(params: {
 async function selectRelevantPairsSemantic(params: {
   ai: GoogleGenAI;
   pairs: ToneConversationPair[];
+  recencyMode?: RecencyWeightMode;
   incomingText: string;
   recentContextLines: string[];
   recentOutgoingTurns: string[];
@@ -1049,13 +1138,24 @@ async function selectRelevantPairsSemantic(params: {
     return { selected: [], antiExamples: [], method: 'lexical' };
   }
 
+  const useRecency = params.recencyMode !== 'uniform';
   const recentNorms = params.recentOutgoingTurns.map(normalizeForSimilarity).filter(Boolean);
   const queryContext =
     params.recentContextLines.length > 0
       ? `직전 흐름: ${params.recentContextLines.slice(-2).join(' / ')} | 상대: ${params.incomingText}`
       : `상대: ${params.incomingText}`;
 
-  const pairEmbedTexts = params.pairs.slice(0, 260).map((p) => formatPairForEmbedding(p));
+  // Prioritize user-corrected & highest-recency pairs within the 260 embedding window
+  const pairsForEmbedding = [...params.pairs]
+    .sort((a, b) => {
+      const aCorr = a.note === '교정 학습' || a.note === '승인 수정 학습' ? 2 : 0;
+      const bCorr = b.note === '교정 학습' || b.note === '승인 수정 학습' ? 2 : 0;
+      if (aCorr !== bCorr) return bCorr - aCorr;
+      return (b.recencyScore ?? 0.5) - (a.recencyScore ?? 0.5);
+    })
+    .slice(0, 260);
+
+  const pairEmbedTexts = pairsForEmbedding.map((p) => formatPairForEmbedding(p));
   const embeddings = await getOrComputeEmbeddings(
     params.ai,
     [queryContext, ...pairEmbedTexts],
@@ -1082,10 +1182,17 @@ async function selectRelevantPairsSemantic(params: {
       (incomingIsQuestion === pairIsQuestion ? 0.05 : 0) +
       (incomingIsShort && pairIsShort ? 0.04 : 0);
 
+    // Recency bonus: newer conversations win ties and get a meaningful boost (-0.08 .. +0.08)
+    const recencyBoost =
+      useRecency && typeof pair.recencyScore === 'number'
+        ? (pair.recencyScore - 0.5) * 0.16
+        : 0;
+
     const combinedScore = repeatsRecent
       ? -1
       : (usedSemantic ? cosSim * 0.78 + lexSim * 0.22 : lexSim) +
         cadenceBonus +
+        recencyBoost +
         (isCorrectionLearned ? 0.16 : 0);
 
     return { pair, idx, score: combinedScore, isCorrectionLearned };
@@ -1108,11 +1215,15 @@ async function selectRelevantPairsSemantic(params: {
     selectedList.push(s.pair);
   }
 
-  // Add diverse baseline examples for broad style anchoring
+  // Add diverse baseline examples, biased toward recent pairs when recency weighting is active
   const remaining = scored.filter((s) => !pickedIds.has(s.pair.id) && s.score >= 0);
-  const step = Math.max(1, Math.floor(remaining.length / Math.max(1, maxPairs - selectedList.length)));
-  for (let i = 0; i < remaining.length && selectedList.length < maxPairs; i += step) {
-    selectedList.push(remaining[i].pair);
+  if (useRecency) {
+    remaining.sort((a, b) => (b.pair.recencyScore ?? 0.5) - (a.pair.recencyScore ?? 0.5));
+  }
+  const poolSlice = useRecency ? remaining.slice(0, Math.max(8, Math.ceil(remaining.length * 0.55))) : remaining;
+  const step = Math.max(1, Math.floor(poolSlice.length / Math.max(1, maxPairs - selectedList.length)));
+  for (let i = 0; i < poolSlice.length && selectedList.length < maxPairs; i += step) {
+    selectedList.push(poolSlice[i].pair);
   }
 
   // Extract DPO negative preference pairs (rejected AI output -> user-chosen output)
@@ -1137,47 +1248,76 @@ const styleCentroidCache = new Map<string, number[]>();
 async function computeUserStyleCentroid(params: {
   ai: GoogleGenAI;
   sampleMessages: string[];
+  sampleWeights?: number[];
+  recencyMode?: RecencyWeightMode;
   pairs: ToneConversationPair[];
 }): Promise<number[] | null> {
-  const pool: string[] = [];
-  // Prioritize user-corrected replies first, then balanced samples/pairs
+  const useRecency = params.recencyMode !== 'uniform';
+  const weightByText = new Map<string, number>();
+  const addCandidate = (rawText: string, w: number) => {
+    const clean = rawText.replace(/\n+/g, ' ').trim();
+    if (clean.length < 2) return;
+    const prev = weightByText.get(clean) ?? 0;
+    if (w > prev) weightByText.set(clean, w);
+  };
+
   for (const p of params.pairs) {
-    if (p.note === '교정 학습' || p.note === '승인 수정 학습') {
-      const clean = p.reply.replace(/\n+/g, ' ').trim();
-      if (clean.length >= 2) pool.push(clean);
+    const isCorr = p.note === '교정 학습' || p.note === '승인 수정 학습';
+    if (isCorr) {
+      addCandidate(p.reply, 2.4);
     }
   }
-  for (const s of params.sampleMessages) {
-    const clean = s.trim();
-    if (clean.length >= 2) pool.push(clean);
-  }
+  params.sampleMessages.forEach((s, idx) => {
+    const w =
+      useRecency && params.sampleWeights && params.sampleWeights[idx] !== undefined
+        ? recencyToWeight(params.sampleWeights[idx])
+        : 1.0;
+    addCandidate(s, w);
+  });
   for (const p of params.pairs) {
-    const clean = p.reply.replace(/\n+/g, ' ').trim();
-    if (clean.length >= 2) pool.push(clean);
+    const isCorr = p.note === '교정 학습' || p.note === '승인 수정 학습';
+    const w = useRecency ? recencyToWeight(p.recencyScore, isCorr) : isCorr ? 1.5 : 1.0;
+    addCandidate(p.reply, w);
   }
 
-  const distinct = Array.from(new Set(pool)).slice(0, 72);
-  if (distinct.length < 4) return null;
+  // Sort by weight desc so top 72 reflect user's newest & corrected utterances
+  const ordered = Array.from(weightByText.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 72);
+  if (ordered.length < 4) return null;
 
-  const cacheKey = crypto.createHash('sha256').update(distinct.join('\n')).digest('hex');
+  const cacheSignature = ordered.map(([t, w]) => `${t}:${w.toFixed(2)}`).join('\n');
+  const cacheKey = crypto.createHash('sha256').update(cacheSignature).digest('hex');
   const cachedCentroid = styleCentroidCache.get(cacheKey);
   if (cachedCentroid) return cachedCentroid;
 
-  const embeddings = await getOrComputeEmbeddings(params.ai, distinct, 24, 1800);
-  const vectors = Array.from(embeddings.values());
-  if (vectors.length < 3) return null;
+  const embeddings = await getOrComputeEmbeddings(
+    params.ai,
+    ordered.map(([t]) => t),
+    24,
+    1800
+  );
+  if (embeddings.size < 3) return null;
 
-  const dim = vectors[0].length;
+  const firstVec = Array.from(embeddings.values())[0];
+  const dim = firstVec.length;
   const avg = new Array<number>(dim).fill(0);
-  for (const vec of vectors) {
-    if (vec.length !== dim) continue;
+  let sumW = 0;
+  let embeddedCount = 0;
+  for (const [text, w] of ordered) {
+    const vec = embeddings.get(text);
+    if (!vec || vec.length !== dim) continue;
     for (let i = 0; i < dim; i++) {
-      avg[i] += vec[i];
+      avg[i] += vec[i] * w;
     }
+    sumW += w;
+    embeddedCount++;
   }
+  if (sumW === 0 || embeddedCount < 3) return null;
+
   let norm = 0;
   for (let i = 0; i < dim; i++) {
-    avg[i] /= vectors.length;
+    avg[i] /= sumW;
     norm += avg[i] * avg[i];
   }
   norm = Math.sqrt(norm);
@@ -1185,7 +1325,7 @@ async function computeUserStyleCentroid(params: {
   for (let i = 0; i < dim; i++) {
     avg[i] /= norm;
   }
-  if (vectors.length >= Math.min(distinct.length, 16)) {
+  if (embeddedCount >= Math.min(ordered.length, 16)) {
     if (styleCentroidCache.size > 40) styleCentroidCache.clear();
     styleCentroidCache.set(cacheKey, avg);
   }
@@ -1562,25 +1702,43 @@ function isHarshOrEumseumLine(text: string): boolean {
 
 function filterToneCorpusForRoom(params: {
   sampleMessages: string[];
+  sampleWeights?: number[];
   conversationPairs: ToneConversationPair[];
   isPartnerRoom: boolean;
   isFormalRoom: boolean;
 }): {
   sampleMessages: string[];
+  sampleWeights?: number[];
   conversationPairs: ToneConversationPair[];
   sanitizeDna: boolean;
 } {
   if (!params.isPartnerRoom && !params.isFormalRoom) {
     return {
       sampleMessages: params.sampleMessages,
+      sampleWeights: params.sampleWeights,
       conversationPairs: params.conversationPairs,
       sanitizeDna: false,
     };
   }
-  const cleanSamples = params.sampleMessages.filter((s) => !isHarshOrEumseumLine(s));
+  const cleanSamples: string[] = [];
+  const cleanWeights: number[] = [];
+  params.sampleMessages.forEach((s, idx) => {
+    if (!isHarshOrEumseumLine(s)) {
+      cleanSamples.push(s);
+      if (params.sampleWeights && params.sampleWeights[idx] !== undefined) {
+        cleanWeights.push(params.sampleWeights[idx]);
+      }
+    }
+  });
   const cleanPairs = params.conversationPairs.filter((p) => !isHarshOrEumseumLine(p.reply));
+  const useCleanSamples = cleanSamples.length >= 3;
   return {
-    sampleMessages: cleanSamples.length >= 3 ? cleanSamples : params.sampleMessages,
+    sampleMessages: useCleanSamples ? cleanSamples : params.sampleMessages,
+    sampleWeights: useCleanSamples
+      ? cleanWeights.length === cleanSamples.length
+        ? cleanWeights
+        : undefined
+      : params.sampleWeights,
     conversationPairs: cleanPairs.length >= 2 ? cleanPairs : params.conversationPairs,
     sanitizeDna: true,
   };
@@ -2110,6 +2268,8 @@ async function runTwoStageStyleReplyPipeline(params: {
   toneName?: string;
   styleSummary?: string;
   sampleMessages: string[];
+  sampleWeights?: number[];
+  recencyMode?: RecencyWeightMode;
   conversationPairs: ToneConversationPair[];
   settings: ToneSettings;
   memories?: PersonaMemory[];
@@ -2133,15 +2293,19 @@ async function runTwoStageStyleReplyPipeline(params: {
 
   const sanitizedCorpus = filterToneCorpusForRoom({
     sampleMessages: params.sampleMessages,
+    sampleWeights: params.sampleWeights,
     conversationPairs: params.conversationPairs,
     isPartnerRoom,
     isFormalRoom,
   });
 
+  const recencyMode = params.recencyMode ?? 'balanced';
   const recentOutgoingTurns = extractRecentOutgoingTurns(params.contextMessages, 6);
   const rawDna = computeStyleDna(
     sanitizedCorpus.sampleMessages,
-    sanitizedCorpus.conversationPairs
+    sanitizedCorpus.conversationPairs,
+    sanitizedCorpus.sampleWeights,
+    recencyMode
   );
   const dna: StyleDna | null =
     rawDna && (isPartnerRoom || isFormalRoom)
@@ -2163,6 +2327,7 @@ async function runTwoStageStyleReplyPipeline(params: {
       ? selectRelevantPairsSemantic({
           ai: params.ai,
           pairs: sanitizedCorpus.conversationPairs,
+          recencyMode,
           incomingText: params.incomingText,
           recentContextLines,
           recentOutgoingTurns,
@@ -2177,6 +2342,8 @@ async function runTwoStageStyleReplyPipeline(params: {
   const styleCentroidPromise = computeUserStyleCentroid({
     ai: params.ai,
     sampleMessages: sanitizedCorpus.sampleMessages,
+    sampleWeights: sanitizedCorpus.sampleWeights,
+    recencyMode,
     pairs: sanitizedCorpus.conversationPairs,
   });
 
@@ -2324,6 +2491,8 @@ async function runTwoStageStyleReplyPipeline(params: {
   const recentNorms = new Set(recentOutgoingTurns.map(normalizeForSimilarity));
   const rawSamples = selectRepresentativeSamples({
     sampleMessages: sanitizedCorpus.sampleMessages,
+    sampleWeights: sanitizedCorpus.sampleWeights,
+    recencyMode,
     incomingText: params.incomingText,
     recentNorms,
     dna,
@@ -2592,6 +2761,8 @@ export async function generateKakaoReply(params: {
     toneName: params.toneProfile?.name,
     styleSummary: params.toneProfile?.styleSummary,
     sampleMessages: params.toneProfile?.sampleMessages ?? [],
+    sampleWeights: params.toneProfile?.sampleWeights,
+    recencyMode: params.toneProfile?.recencyMode,
     conversationPairs: params.toneProfile?.conversationPairs ?? [],
     settings: toneSettings,
     memories: params.memories,
@@ -2602,6 +2773,8 @@ export async function generateKakaoReply(params: {
 export async function analyzeToneSamples(params: {
   name: string;
   sampleMessages: string[];
+  sampleWeights?: number[];
+  recencyMode?: RecencyWeightMode;
   conversationPairs?: ToneConversationPair[];
   userNotes?: string;
 }): Promise<{
@@ -2615,11 +2788,25 @@ export async function analyzeToneSamples(params: {
   modelUsed: string;
 }> {
   const ai = getAiClient();
-  const samples = params.sampleMessages
-    .map((s) => s.trim())
-    .filter(Boolean)
-    .slice(0, 80);
-  const pairs = (params.conversationPairs ?? []).slice(0, 40);
+  const recencyMode = params.recencyMode ?? 'balanced';
+  const useRecency = recencyMode !== 'uniform';
+  const allSamples = params.sampleMessages.map((s) => s.trim()).filter(Boolean);
+  const allPairs = params.conversationPairs ?? [];
+
+  // Sort samples & pairs by recency weight when weighting is enabled so Gemini focuses on newest speech
+  const indexedSamples = allSamples.map((s, idx) => ({
+    text: s,
+    weight: useRecency && params.sampleWeights?.[idx] !== undefined ? params.sampleWeights[idx] : 0.5,
+  }));
+  if (useRecency) {
+    indexedSamples.sort((a, b) => b.weight - a.weight);
+  }
+  const samples = indexedSamples.slice(0, 80);
+
+  const sortedPairs = useRecency
+    ? [...allPairs].sort((a, b) => (b.recencyScore ?? 0.5) - (a.recencyScore ?? 0.5))
+    : allPairs;
+  const pairs = sortedPairs.slice(0, 45);
 
   if (samples.length < 2 && pairs.length < 2) {
     const err = new Error(
@@ -2629,25 +2816,48 @@ export async function analyzeToneSamples(params: {
     throw err;
   }
 
-  const dna = computeStyleDna(samples, pairs);
+  const dna = computeStyleDna(allSamples, allPairs, params.sampleWeights, recencyMode);
   const dnaText = formatStyleDnaBlock(dna);
+
+  const formatRecencyTag = (score: number | undefined, sentDate?: string) => {
+    if (!useRecency && !sentDate) return '';
+    const tier =
+      typeof score === 'number'
+        ? score >= 0.72
+          ? '최신'
+          : score >= 0.42
+            ? '최근'
+            : '과거'
+        : '';
+    const parts = [sentDate, tier].filter(Boolean);
+    return parts.length > 0 ? `[${parts.join(' · ')}] ` : '';
+  };
 
   const prompt = [
     `말투 프로필 이름: ${params.name}`,
     params.userNotes?.trim() ? `사용자 본인 설명: ${params.userNotes.trim()}` : '',
     dnaText,
     pairs.length > 0
-      ? `[실제 대화 맥락별 답장 예시 (${pairs.length}쌍)]\n` +
+      ? `[실제 대화 맥락별 답장 예시 (${pairs.length}쌍${useRecency ? ' — 최신 가중 정렬' : ''})]\n` +
         pairs
-          .map((p, i) => `${i + 1}. 상대: "${p.incoming}" → 나: "${p.reply.replace(/\n+/g, ' / ')}"`)
+          .map(
+            (p, i) =>
+              `${i + 1}. ${formatRecencyTag(p.recencyScore, p.sentDate)}상대: "${p.incoming}" → 나: "${p.reply.replace(/\n+/g, ' / ')}"`
+          )
           .join('\n')
       : '',
     samples.length > 0
-      ? `[사용자가 실제로 보낸 카카오톡 문장 샘플 (${samples.length}개)]\n` +
-        samples.map((line, i) => `${i + 1}. ${line}`).join('\n')
+      ? `[사용자가 실제로 보낸 카카오톡 문장 샘플 (${samples.length}개${useRecency ? ' — 최신순' : ''})]\n` +
+        samples
+          .map((item, i) => `${i + 1}. ${formatRecencyTag(item.weight)}${item.text}`)
+          .join('\n')
       : '',
     '',
-    '위 실측 통계와 실제 발화를 분석해 AI가 챗봇 냄새 없이 이 사람의 카톡 리듬과 어미를 재현할 수 있는 특징과 모방 핵심 요약을 작성해 주세요. 구어체 맞춤법 완화나 급한 타자 오타(예: 햇어, 받침 흘림 등) 습관이 실제 발화에 보이면 그대로 특징에 포함하고, 특정 욕설이나 "ㄱ-" 같은 기호를 매번 반복하라고 지시하지 마세요.',
+    '위 실측 통계와 실제 발화를 분석해 AI가 챗봇 냄새 없이 이 사람의 카톡 리듬과 어미를 재현할 수 있는 특징과 모방 핵심 요약을 작성해 주세요. ' +
+      (useRecency
+        ? '특히 [최신]/[최근] 태그가 붙은 최근 대화일수록 현재 실제 말투에 가까우므로, 과거와 최근 말투에 차이가 있다면 최신 대화의 종결어미·문장 길이·기호·어휘 습관을 최우선으로 반영하세요. '
+        : '') +
+      '구어체 맞춤법 완화나 급한 타자 오타(예: 햇어, 받침 흘림 등) 습관이 실제 발화에 보이면 그대로 특징에 포함하고, 특정 욕설이나 "ㄱ-" 같은 기호를 매번 반복하라고 지시하지 마세요.',
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -2725,6 +2935,7 @@ export async function refineToneProfile(params: {
   name: string;
   styleSummary: string;
   sampleMessages: string[];
+  sampleWeights?: number[];
   conversationPairs: ToneConversationPair[];
   settings: ToneSettings;
 }): Promise<{
@@ -2733,7 +2944,7 @@ export async function refineToneProfile(params: {
   modelUsed: string;
 }> {
   const ai = getAiClient();
-  const dna = computeStyleDna(params.sampleMessages, params.conversationPairs);
+  const dna = computeStyleDna(params.sampleMessages, params.conversationPairs, params.sampleWeights);
 
   const profanityDesc =
     params.settings.profanityLevel === 'none'
@@ -2854,6 +3065,8 @@ export async function previewToneReply(params: {
   name: string;
   styleSummary: string;
   sampleMessages: string[];
+  sampleWeights?: number[];
+  recencyMode?: RecencyWeightMode;
   conversationPairs?: ToneConversationPair[];
   settings?: ToneSettings;
   memories?: PersonaMemory[];
@@ -2911,6 +3124,8 @@ export async function previewToneReply(params: {
     toneName: params.name,
     styleSummary: params.styleSummary,
     sampleMessages: params.sampleMessages,
+    sampleWeights: params.sampleWeights,
+    recencyMode: params.recencyMode,
     conversationPairs: pairs,
     settings,
     memories: params.memories,
@@ -2921,6 +3136,7 @@ export async function extractSelfMemoryFromKakao(params: {
   speakerName: string;
   excerpts: string[];
   existingMemories?: PersonaMemory[];
+  recencyMode?: RecencyWeightMode;
   styleHint?: string;
 }): Promise<{
   memories: Array<{
@@ -2934,6 +3150,7 @@ export async function extractSelfMemoryFromKakao(params: {
   modelUsed: string;
 }> {
   const ai = getAiClient();
+  const useRecency = (params.recencyMode ?? 'balanced') !== 'uniform';
   const excerpts = params.excerpts.map((e) => e.trim()).filter(Boolean).slice(0, 240);
   if (excerpts.length < 3) {
     const err = new Error('분석할 카톡 대화 발췌가 너무 적습니다.') as Error & {
@@ -2955,14 +3172,20 @@ export async function extractSelfMemoryFromKakao(params: {
     `분석 대상 화자(나): "${params.speakerName}"`,
     params.styleHint ? `[통계 참고]\n${params.styleHint}` : '',
     existingSummary,
-    `[실제 카카오톡 대화 발췌 (${excerpts.length}개 구간)]\n${excerpts.join('\n')}`,
+    `[실제 카카오톡 대화 발췌 (${excerpts.length}개 구간${useRecency ? ' — 최신 대화 중심 가중 선별' : ''})]\n${excerpts.join('\n')}`,
     '',
     '위 실제 대화 기록만 근거로 다음 3가지를 추출하세요:\n' +
       '1) memories: 화자("' +
       params.speakerName +
-      '") 본인에 대한 장기 기억 10~18건 (기본정보·거주지·생일/복무, 주 게임·포지션·캐릭터·서버, 스포츠 응원팀/투자/개발 관심사, 방 친구들의 이름과 별명/관계, 음식/음악 취향, 최근 겪은 주요 사건·근황). 대화에 없는 내용은 절대 추측하지 마세요.\n' +
-      '2) styleSummary: 이 사람의 실제 카톡 말투(어미, 호흡, 띄어쓰기/오타 습관, 추임새, 기호 비율)를 균형 있게 모방하는 5~7문장 프롬프트 지침 (특정 욕설이나 "ㄱ-"을 매번 반복하지 않도록 실제 사용 빈도 반영).\n' +
-      '3) curatedPairs: 위 로그 기반의 자연스러운 [상대 말 -> 내 답장] Few-Shot 예시 12~16쌍 (단조로운 욕설/반복 답장 제외, 질문·잡담·게임·근황·반응 골고루 포함).',
+      '") 본인에 대한 장기 기억 10~18건 (기본정보·거주지·생일/복무, 주 게임·포지션·캐릭터·서버, 스포츠 응원팀/투자/개발 관심사, 방 친구들의 이름과 별명/관계, 음식/음악 취향, 최근 겪은 주요 사건·근황). 대화에 없는 내용은 절대 추측하지 마세요.' +
+      (useRecency
+        ? ' 과거 대화와 [최신] 대화의 사실/근황이 다를 경우 반드시 [최신] 대화의 현재 상태·취향·근황을 우선 반영하세요.'
+        : '') +
+      '\n2) styleSummary: 이 사람의 실제 카톡 말투(어미, 호흡, 띄어쓰기/오타 습관, 추임새, 기호 비율)를 균형 있게 모방하는 5~7문장 프롬프트 지침 (특정 욕설이나 "ㄱ-"을 매번 반복하지 않도록 실제 사용 빈도 반영).' +
+      (useRecency
+        ? ' 특히 [최신] 구간의 현재 말투와 리듬을 가장 높은 비중으로 반영하세요.'
+        : '') +
+      '\n3) curatedPairs: 위 로그 기반의 자연스러운 [상대 말 -> 내 답장] Few-Shot 예시 12~16쌍 (단조로운 욕설/반복 답장 제외, 질문·잡담·게임·근황·반응 골고루 포함, 최신 대화 위주).',
   ]
     .filter(Boolean)
     .join('\n\n');

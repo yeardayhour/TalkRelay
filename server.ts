@@ -81,6 +81,7 @@ import {
   DEFAULT_TONE_SETTINGS,
   type ChatMessage,
   type MemoryCategory,
+  type RecencyWeightMode,
   type ReplyMode,
   type Room,
   type RoomType,
@@ -1758,18 +1759,39 @@ async function startServer() {
     };
   };
 
+  const parseRecencyModeInput = (raw: unknown): RecencyWeightMode => {
+    if (raw === 'recent_focus' || raw === 'uniform') return raw;
+    return 'balanced';
+  };
+
+  const parseSampleWeightsInput = (raw: unknown, maxLen: number): number[] | undefined => {
+    if (!Array.isArray(raw) || maxLen <= 0) return undefined;
+    return raw.slice(0, maxLen).map((v) => {
+      const n = typeof v === 'number' ? v : Number(v);
+      return Number.isFinite(n) ? Math.max(0.05, Math.min(1, Number(n.toFixed(3)))) : 1;
+    });
+  };
+
   const parseConversationPairsInput = (raw: unknown): ToneConversationPair[] => {
     if (!Array.isArray(raw)) return [];
     return raw
       .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
       .map((item, idx) => {
         const rejected = sanitizeString(item.rejectedReply, 500);
+        const rawRecency =
+          typeof item.recencyScore === 'number' && Number.isFinite(item.recencyScore)
+            ? Math.max(0.05, Math.min(1, Number(item.recencyScore.toFixed(3))))
+            : undefined;
+        const rawDate = sanitizeString(item.sentDate, 20);
+        const sentDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : undefined;
         return {
           id: sanitizeString(item.id, 64) || `pair_${Date.now()}_${idx}`,
           incoming: sanitizeString(item.incoming, 500),
           reply: sanitizeString(item.reply, 500),
           ...(rejected ? { rejectedReply: rejected } : {}),
           note: sanitizeString(item.note, 120) || undefined,
+          ...(rawRecency !== undefined ? { recencyScore: rawRecency } : {}),
+          ...(sentDate ? { sentDate } : {}),
         };
       })
       .filter((p) => p.incoming.length > 0 && p.reply.length > 0)
@@ -1787,8 +1809,10 @@ async function startServer() {
       ? (req.body.sampleMessages as unknown[])
           .map((s) => sanitizeString(s, 300))
           .filter(Boolean)
-          .slice(0, 80)
+          .slice(0, 150)
       : [];
+    const sampleWeights = parseSampleWeightsInput(req.body?.sampleWeights, rawSamples.length);
+    const recencyMode = parseRecencyModeInput(req.body?.recencyMode);
     const conversationPairs = parseConversationPairsInput(req.body?.conversationPairs);
 
     if (rawSamples.length < 2 && conversationPairs.length < 2) {
@@ -1800,6 +1824,8 @@ async function startServer() {
       const result = await analyzeToneSamples({
         name,
         sampleMessages: rawSamples,
+        sampleWeights,
+        recencyMode,
         conversationPairs,
         userNotes,
       });
@@ -1817,8 +1843,9 @@ async function startServer() {
       ? (req.body.sampleMessages as unknown[])
           .map((s) => sanitizeString(s, 300))
           .filter(Boolean)
-          .slice(0, 50)
+          .slice(0, 150)
       : [];
+    const sampleWeights = parseSampleWeightsInput(req.body?.sampleWeights, rawSamples.length);
     const conversationPairs = parseConversationPairsInput(req.body?.conversationPairs);
     const settings = parseToneSettingsInput(req.body?.settings);
 
@@ -1832,6 +1859,7 @@ async function startServer() {
         name,
         styleSummary,
         sampleMessages: rawSamples,
+        sampleWeights,
         conversationPairs,
         settings,
       });
@@ -1854,6 +1882,8 @@ async function startServer() {
           .filter(Boolean)
           .slice(0, 150)
       : [];
+    const sampleWeights = parseSampleWeightsInput(req.body?.sampleWeights, sampleMessages.length);
+    const recencyMode = parseRecencyModeInput(req.body?.recencyMode);
     const conversationPairs = parseConversationPairsInput(req.body?.conversationPairs);
     const settings = parseToneSettingsInput(req.body?.settings);
     const recentTurns = Array.isArray(req.body?.recentTurns)
@@ -1881,6 +1911,8 @@ async function startServer() {
         name,
         styleSummary,
         sampleMessages,
+        sampleWeights,
+        recencyMode,
         conversationPairs,
         settings,
         memories: listPersonaMemories(),
@@ -1907,6 +1939,8 @@ async function startServer() {
           .filter(Boolean)
           .slice(0, 150)
       : [];
+    const sampleWeights = parseSampleWeightsInput(req.body?.sampleWeights, sampleMessages.length);
+    const recencyMode = parseRecencyModeInput(req.body?.recencyMode);
     const conversationPairs = parseConversationPairsInput(req.body?.conversationPairs);
     const settings = parseToneSettingsInput(req.body?.settings);
 
@@ -1923,6 +1957,8 @@ async function startServer() {
       name,
       description,
       sampleMessages,
+      sampleWeights,
+      recencyMode,
       conversationPairs,
       styleSummary,
       settings,
@@ -1945,6 +1981,8 @@ async function startServer() {
       name: string;
       description: string;
       sampleMessages: string[];
+      sampleWeights: number[];
+      recencyMode: RecencyWeightMode;
       conversationPairs: ToneConversationPair[];
       styleSummary: string;
       settings: ToneSettings;
@@ -1973,6 +2011,13 @@ async function startServer() {
         .map((s) => sanitizeString(s, 300))
         .filter(Boolean)
         .slice(0, 150);
+    }
+    if (Array.isArray(req.body?.sampleWeights)) {
+      const targetLen = patch.sampleMessages?.length ?? existing.sampleMessages.length;
+      patch.sampleWeights = parseSampleWeightsInput(req.body.sampleWeights, targetLen) ?? [];
+    }
+    if (req.body?.recencyMode !== undefined) {
+      patch.recencyMode = parseRecencyModeInput(req.body.recencyMode);
     }
     if (Array.isArray(req.body?.conversationPairs)) {
       patch.conversationPairs = parseConversationPairsInput(req.body.conversationPairs);
@@ -2096,6 +2141,7 @@ async function startServer() {
   app.post('/api/memories/extract-kakao', async (req, res) => {
     const speakerName = sanitizeString(req.body?.speakerName, 60);
     const styleHint = sanitizeString(req.body?.styleHint, 500);
+    const recencyMode = parseRecencyModeInput(req.body?.recencyMode);
     const rawScope = sanitizeString(req.body?.scope, 64) || 'global';
     const targetRoom = rawScope !== 'global' ? getRoomById(rawScope) : null;
     const scope = targetRoom ? targetRoom.id : 'global';
@@ -2119,6 +2165,7 @@ async function startServer() {
         speakerName,
         excerpts,
         existingMemories,
+        recencyMode,
         styleHint: targetRoom
           ? `${styleHint ? `${styleHint} · ` : ''}대화방 대상: ${targetRoom.displayName}`
           : styleHint,
