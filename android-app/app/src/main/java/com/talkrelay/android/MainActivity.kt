@@ -812,6 +812,45 @@ class MainActivity : AppCompatActivity() {
         unknownModeGroup.addView(rUnknownOff)
         unknownModeGroup.addView(rUnknownApproval)
         unknownModeGroup.check(if (store.getUnknownRoomMode() == "approval") rUnknownApproval.id else rUnknownOff.id)
+
+        val autoRegisterDesc = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.parseColor("#64748B"))
+            setPadding(0, dp(2), 0, dp(8))
+        }
+        fun syncUnknownModeState(enabled: Boolean) {
+            autoRegisterDesc.text = if (enabled) {
+                "켜짐: 등록되지 않은 새 카톡방이 오면 페르소나 목록에 자동 추가합니다."
+            } else {
+                "꺼짐: 미등록 새 카톡방 알림이 와도 페르소나·대화 기록·감지 로그에 전혀 남기지 않고 무시합니다. (AI 비서 전체 전원과는 별개)"
+            }
+            rUnknownOff.isEnabled = enabled
+            rUnknownApproval.isEnabled = enabled
+            unknownModeGroup.alpha = if (enabled) 1.0f else 0.45f
+        }
+        val autoRegisterSwitch = SwitchMaterial(this).apply {
+            isChecked = store.isCollectModeEnabled()
+            setOnCheckedChangeListener { _, isChecked ->
+                store.setCollectModeEnabled(isChecked)
+                syncUnknownModeState(isChecked)
+            }
+        }
+        syncUnknownModeState(autoRegisterSwitch.isChecked)
+        val autoRegisterHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(6), 0, dp(2))
+            addView(
+                TextView(this@MainActivity).apply {
+                    text = "새 대화방 자동 등록"
+                    textSize = 14f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(Color.parseColor("#0F172A"))
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                }
+            )
+            addView(autoRegisterSwitch)
+        }
         val keepNotifGlobalCheck = CheckBox(this).apply {
             text = "자동 답장 후에도 모바일 상단 알림창에 카톡 기록 남기기"
             isChecked = store.isKeepNotifRecordGlobal()
@@ -906,6 +945,7 @@ class MainActivity : AppCompatActivity() {
             "민감 키워드 (쉼표 구분: 계좌,송금,이체,비밀번호,인증번호,신분증,급해)"
         )
         val saveBehaviorBtn = createStyledButton("편의 · 안전 설정 저장", isPrimary = true) {
+            store.setCollectModeEnabled(autoRegisterSwitch.isChecked)
             store.setUnknownRoomMode(if (unknownModeGroup.checkedRadioButtonId == rUnknownApproval.id) "approval" else "off")
             store.setKeepNotifRecordGlobal(keepNotifGlobalCheck.isChecked)
             store.setDebounceEnabled(debounceCheck.isChecked)
@@ -929,6 +969,8 @@ class MainActivity : AppCompatActivity() {
                 Toast.LENGTH_SHORT
             ).show()
         }
+        behaviorCard.addView(autoRegisterHeader)
+        behaviorCard.addView(autoRegisterDesc)
         behaviorCard.addView(makeLabel("새 대화방 자동 추가 시 기본 응답 모드"))
         behaviorCard.addView(unknownModeGroup)
         behaviorCard.addView(keepNotifGlobalCheck)

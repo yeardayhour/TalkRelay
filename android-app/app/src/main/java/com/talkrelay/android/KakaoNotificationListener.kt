@@ -55,7 +55,8 @@ class KakaoNotificationListener : NotificationListenerService() {
         val notifChannelKey: String,
         val detectedRoomKey: String,
         val safeRoomName: String?,
-        val isGroupChat: Boolean
+        val isGroupChat: Boolean,
+        val debugDetails: String
     )
 
     private data class ParsedKakaoNotif(
@@ -358,25 +359,33 @@ class KakaoNotificationListener : NotificationListenerService() {
             }
         }
 
-        store.appendNotifDebug(
-            "방='$detectedRoomKey' | 보낸이='$senderName' | 단톡=${if (isGroupChat) "Y" else "N"} " +
-                "| ch='$notifChannelKey' (${parsed.debugDetails})"
-        )
-
-        store.recordRecentNotifRoom(
-            channelKey = notifChannelKey,
-            detectedRoomKey = detectedRoomKey,
-            senderName = senderName,
-            sampleText = messageText,
-            isGroupChat = isGroupChat
-        )
-
         val matchedExisting = store.findExistingRoom(
             detectedRoomKey = detectedRoomKey,
             alternateRoomKeys = alternateRoomKeys,
             isGroupChat = isGroupChat,
             channelKey = notifChannelKey
         )
+
+        val isBridgeMode = store.getEngineMode() == "bridge"
+        val allowAutoRegister = store.isCollectModeEnabled()
+        if (!isBridgeMode && matchedExisting == null && !allowAutoRegister) {
+            return
+        }
+
+        if (!isBridgeMode || matchedExisting != null) {
+            store.appendNotifDebug(
+                "방='$detectedRoomKey' | 보낸이='$senderName' | 단톡=${if (isGroupChat) "Y" else "N"} " +
+                    "| ch='$notifChannelKey' (${parsed.debugDetails})"
+            )
+
+            store.recordRecentNotifRoom(
+                channelKey = notifChannelKey,
+                detectedRoomKey = detectedRoomKey,
+                senderName = senderName,
+                sampleText = messageText,
+                isGroupChat = isGroupChat
+            )
+        }
 
         if (replyAction != null) {
             RemoteInputCache.putTarget(
@@ -397,7 +406,7 @@ class KakaoNotificationListener : NotificationListenerService() {
             }
         }
 
-        if (store.getEngineMode() == "bridge") {
+        if (isBridgeMode) {
             val bridgeRoomKey = matchedExisting?.roomKey ?: detectedRoomKey
             val bridgeBatchKey = matchedExisting?.channelKey ?: notifChannelKey
 
@@ -410,7 +419,8 @@ class KakaoNotificationListener : NotificationListenerService() {
                         notifChannelKey = notifChannelKey,
                         detectedRoomKey = detectedRoomKey,
                         safeRoomName = parsed.safeRoomTitle,
-                        isGroupChat = isGroupChat
+                        isGroupChat = isGroupChat,
+                        debugDetails = parsed.debugDetails
                     )
                 )
             }
@@ -461,7 +471,8 @@ class KakaoNotificationListener : NotificationListenerService() {
                     notifChannelKey = notifChannelKey,
                     detectedRoomKey = detectedRoomKey,
                     safeRoomName = parsed.safeRoomTitle,
-                    isGroupChat = isGroupChat
+                    isGroupChat = isGroupChat,
+                    debugDetails = parsed.debugDetails
                 )
             )
         }
@@ -533,9 +544,28 @@ class KakaoNotificationListener : NotificationListenerService() {
                     channelKey = latestMsg.notifChannelKey,
                     senderName = latestMsg.senderName,
                     messageText = combinedText,
-                    isGroupChat = latestMsg.isGroupChat
+                    isGroupChat = latestMsg.isGroupChat,
+                    allowAutoRegister = store.isCollectModeEnabled()
                 )
                 val serverElapsedMs = (SystemClock.elapsedRealtime() - requestStartElapsedMs).coerceAtLeast(0L)
+
+                if (outcome.action == "not_collected" || outcome.action == "ignored_media") {
+                    return@launch
+                }
+
+                if (matchedExisting == null) {
+                    store.appendNotifDebug(
+                        "방='${latestMsg.detectedRoomKey}' | 보낸이='${latestMsg.senderName}' | 단톡=${if (latestMsg.isGroupChat) "Y" else "N"} " +
+                            "| ch='${latestMsg.notifChannelKey}' (${latestMsg.debugDetails})"
+                    )
+                    store.recordRecentNotifRoom(
+                        channelKey = latestMsg.notifChannelKey,
+                        detectedRoomKey = latestMsg.detectedRoomKey,
+                        senderName = latestMsg.senderName,
+                        sampleText = latestMsg.text,
+                        isGroupChat = latestMsg.isGroupChat
+                    )
+                }
 
                 if (outcome.action == "reply" && outcome.replyBubbles.isNotEmpty()) {
                     val remainingDelayMs = (outcome.replyDelayMs - serverElapsedMs).coerceAtLeast(0L)

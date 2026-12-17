@@ -280,6 +280,7 @@ async function processIncomingMessage(params: {
   isGroupChat: boolean;
   source: 'simulator' | 'android';
   bypassCooldown?: boolean;
+  allowAutoRegister?: boolean;
 }) {
   const startedAt = Date.now();
   const bridge = getBridgeSettings('');
@@ -312,6 +313,28 @@ async function processIncomingMessage(params: {
 
   let room: Room | null = resolvedIncoming.room;
   const effectiveNewRoomKey = resolvedIncoming.resolvedRoomKey || params.roomKey;
+  const shouldAutoRegisterUnknown =
+    bridge.collectUnknownRooms && (params.allowAutoRegister ?? true);
+
+  if (!room && !shouldAutoRegisterUnknown) {
+    return {
+      action: 'not_collected' as const,
+      room: null,
+      incomingMessage: null,
+      replyMessage: null,
+      replyMessages: [] as ChatMessage[],
+      replyBubbles: [] as string[],
+      scheduledDelayMs: 0,
+      bubbleIntervalMs: 1200,
+      keepNotifRecord: false,
+      downgradeReason: null,
+      queueItem: null,
+      contextMessages: [] as ChatMessage[],
+      modelUsed: null,
+      latencyMs: Date.now() - startedAt,
+      replyInsights: null,
+    };
+  }
 
   if (!room) {
     room = createRoom({
@@ -1399,6 +1422,10 @@ async function startServer() {
     const senderName = sanitizeString(req.body?.senderName, 60) || roomKey;
     const messageText = sanitizeString(req.body?.messageText, 2000);
     const isGroupChat = Boolean(req.body?.isGroupChat);
+    const allowAutoRegister =
+      req.body?.allowAutoRegister === undefined
+        ? true
+        : Boolean(req.body.allowAutoRegister);
     const asyncMode =
       Boolean(req.body?.asyncMode) || req.headers['x-talkrelay-async'] === '1';
 
@@ -1435,6 +1462,7 @@ async function startServer() {
         messageText,
         isGroupChat,
         source: 'android',
+        allowAutoRegister,
       })
         .then((outcome) => {
           job.status = 'done';
@@ -1476,6 +1504,7 @@ async function startServer() {
         messageText,
         isGroupChat,
         source: 'android',
+        allowAutoRegister,
       });
 
       if (outcome.action === 'reply') {

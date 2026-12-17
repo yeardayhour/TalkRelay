@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Edit3, KeyRound, Plus, RotateCcw, Shield, Trash2 } from 'lucide-react';
 import { apiFetch, setOwnerToken } from '../lib/api.ts';
 import type {
@@ -24,6 +24,7 @@ interface RoomsPersonaViewProps {
     globalGuardrails?: string;
     defaultUnknownRoomMode?: 'approval' | 'off';
     defaultToneProfileId?: string | null;
+    collectUnknownRooms?: boolean;
     quietHoursEnabled?: boolean;
     quietHoursStart?: string;
     quietHoursEnd?: string;
@@ -59,6 +60,10 @@ export const RoomsPersonaView: React.FC<RoomsPersonaViewProps> = ({
   const [unknownMode, setUnknownMode] = useState<'approval' | 'off'>(
     bridge.defaultUnknownRoomMode
   );
+  const [collectUnknownRooms, setCollectUnknownRooms] = useState<boolean>(
+    bridge.collectUnknownRooms
+  );
+  const [togglingCollect, setTogglingCollect] = useState(false);
   const [defaultToneId, setDefaultToneId] = useState<string>(
     bridge.defaultToneProfileId ?? ''
   );
@@ -76,6 +81,10 @@ export const RoomsPersonaView: React.FC<RoomsPersonaViewProps> = ({
 
   const [savingGlobal, setSavingGlobal] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
+
+  useEffect(() => {
+    setCollectUnknownRooms(bridge.collectUnknownRooms);
+  }, [bridge.collectUnknownRooms]);
 
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -95,6 +104,7 @@ export const RoomsPersonaView: React.FC<RoomsPersonaViewProps> = ({
         globalGuardrails: guardrails,
         defaultUnknownRoomMode: unknownMode,
         defaultToneProfileId: defaultToneId || null,
+        collectUnknownRooms,
         quietHoursEnabled: quietEnabled,
         quietHoursStart: quietStart,
         quietHoursEnd: quietEnd,
@@ -107,6 +117,20 @@ export const RoomsPersonaView: React.FC<RoomsPersonaViewProps> = ({
       setTimeout(() => setSavedNotice(false), 2500);
     } finally {
       setSavingGlobal(false);
+    }
+  };
+
+  const handleToggleCollectUnknownRooms = async () => {
+    if (togglingCollect) return;
+    const next = !collectUnknownRooms;
+    setCollectUnknownRooms(next);
+    setTogglingCollect(true);
+    try {
+      await onSaveBridgeSettings({ collectUnknownRooms: next });
+    } catch {
+      setCollectUnknownRooms(!next);
+    } finally {
+      setTogglingCollect(false);
     }
   };
 
@@ -372,15 +396,46 @@ export const RoomsPersonaView: React.FC<RoomsPersonaViewProps> = ({
 
             {/* Unknown Room Mode & Media Filter */}
             <div className="space-y-3 rounded-lg border border-slate-200 bg-slate-50/70 p-4">
-              <div>
+              <div className="flex items-start justify-between gap-3 border-b border-slate-200/80 pb-3">
+                <div className="space-y-0.5">
+                  <span className="block text-xs font-semibold text-slate-800">
+                    새 대화방 자동 등록
+                  </span>
+                  <p className="text-[11px] leading-relaxed text-slate-500">
+                    {collectUnknownRooms
+                      ? '켜짐: 미등록 새 대화방 알림이 오면 페르소나 목록에 자동 등록합니다.'
+                      : '꺼짐: 미등록 새 대화방은 페르소나·대화 기록·메시지 로그에 전혀 남기지 않고 무시합니다. (AI 비서 전체 전원과는 별개)'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={collectUnknownRooms}
+                  aria-label="새 대화방 자동 등록"
+                  disabled={togglingCollect}
+                  onClick={handleToggleCollectUnknownRooms}
+                  className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus:outline-none disabled:opacity-60 ${
+                    collectUnknownRooms ? 'bg-slate-900' : 'bg-slate-300'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
+                      collectUnknownRooms ? 'translate-x-4' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              <div className={!collectUnknownRooms ? 'opacity-50' : ''}>
                 <span className="mb-1.5 block text-xs font-semibold text-slate-700">
                   새 대화방 자동 등록 시 기본 응답 모드
                 </span>
                 <div className="inline-grid grid-cols-2 gap-1 rounded-lg bg-slate-200/70 p-1">
                   <button
                     type="button"
+                    disabled={!collectUnknownRooms}
                     onClick={() => setUnknownMode('off')}
-                    className={`rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                    className={`rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap disabled:cursor-not-allowed ${
                       unknownMode === 'off'
                         ? 'bg-white text-slate-900 shadow-xs'
                         : 'text-slate-600 hover:text-slate-900'
@@ -390,8 +445,9 @@ export const RoomsPersonaView: React.FC<RoomsPersonaViewProps> = ({
                   </button>
                   <button
                     type="button"
+                    disabled={!collectUnknownRooms}
                     onClick={() => setUnknownMode('approval')}
-                    className={`rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                    className={`rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap disabled:cursor-not-allowed ${
                       unknownMode === 'approval'
                         ? 'bg-white text-slate-900 shadow-xs'
                         : 'text-slate-600 hover:text-slate-900'

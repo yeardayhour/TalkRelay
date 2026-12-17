@@ -479,7 +479,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
             실시간 카톡 알림 시뮬레이터
           </h1>
           <p className="mt-1 text-sm text-slate-600">
-            대답 텀, 한 줄씩 연속 말풍선 전송, 최대 200건 맥락 기억, 새 방 자동 등록(기본 끄기)을 바로 써보고 검증합니다.
+            대답 텀, 한 줄씩 연속 말풍선 전송, 최대 200건 맥락 기억, 새 방 자동 등록 설정을 바로 써보고 검증합니다.
           </p>
         </div>
 
@@ -554,8 +554,14 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                     미등록 새 방 테스트: {unknownRoomKey || '(이름 입력)'}
                   </h2>
                   <p className="text-xs text-slate-500">
-                    페르소나 목록에 자동 추가 · 기본 모드:{' '}
-                    {bridge.defaultUnknownRoomMode === 'approval' ? '승인 대기함' : '끄기 (기록만)'}
+                    {bridge.collectUnknownRooms ? (
+                      <>
+                        페르소나 목록에 자동 추가 · 기본 모드:{' '}
+                        {bridge.defaultUnknownRoomMode === 'approval' ? '승인 대기함' : '끄기 (기록만)'}
+                      </>
+                    ) : (
+                      '새 대화방 자동 등록 꺼짐 · 페르소나·기록·로그에 남기지 않고 무시'
+                    )}
                   </p>
                 </div>
               ) : selectedRoom ? (
@@ -635,8 +641,21 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                     등록되지 않은 카톡방 알림 시뮬레이션
                   </h3>
                   <p className="mt-1 text-xs text-slate-600">
-                    감지된 새 대화방은 별도 제외 목록 없이 바로 <strong>페르소나 목록에 자동 추가</strong>되며, 기본 응답 설정은{' '}
-                    <strong>{bridge.defaultUnknownRoomMode === 'approval' ? '승인 모드' : '끄기 (기록만)'}</strong>로 시작합니다.
+                    {bridge.collectUnknownRooms ? (
+                      <>
+                        감지된 새 대화방은 별도 제외 목록 없이 바로{' '}
+                        <strong>페르소나 목록에 자동 추가</strong>되며, 기본 응답 설정은{' '}
+                        <strong>
+                          {bridge.defaultUnknownRoomMode === 'approval' ? '승인 모드' : '끄기 (기록만)'}
+                        </strong>
+                        로 시작합니다.
+                      </>
+                    ) : (
+                      <>
+                        현재 <strong>새 대화방 자동 등록이 꺼져 있어</strong> 미등록 카톡방에서 메시지가 와도{' '}
+                        <strong>페르소나 목록·대화 기록·메시지 로그에 전혀 남기지 않고 무시</strong>됩니다.
+                      </>
+                    )}
                   </p>
                 </div>
 
@@ -855,7 +874,7 @@ export const SimulatorView: React.FC<SimulatorViewProps> = ({
                     <>
                       <Slash className="h-4 w-4 text-slate-500" aria-hidden="true" />
                       <span className="font-medium text-slate-700">
-                        미등록 방이 기록 전용으로 처리되었습니다
+                        새 대화방 자동 등록이 꺼져 있어 페르소나·대화 기록·로그에 남기지 않고 무시되었습니다
                       </span>
                     </>
                   )}

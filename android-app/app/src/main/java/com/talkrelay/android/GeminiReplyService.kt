@@ -786,7 +786,8 @@ object GeminiReplyService {
         channelKey: String?,
         senderName: String,
         messageText: String,
-        isGroupChat: Boolean
+        isGroupChat: Boolean,
+        allowAutoRegister: Boolean = true
     ): BridgeReplyOutcome {
         val serverUrl = BuildConfig.SERVER_URL.trim().trimEnd('/')
         val token = BuildConfig.BRIDGE_TOKEN.trim()
@@ -803,6 +804,7 @@ object GeminiReplyService {
             put("senderName", senderName)
             put("messageText", messageText)
             put("isGroupChat", isGroupChat)
+            put("allowAutoRegister", allowAutoRegister)
             put("asyncMode", true)
         }
 
